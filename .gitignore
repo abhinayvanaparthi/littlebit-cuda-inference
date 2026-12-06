@@ -7,6 +7,7 @@ env/
 build_cuda_unpack/
 build_cuda_int2/
 build_cuda_int2_group/
+build_cuda_nf4_hadamard/
 build/
 bin/
 __pycache__/
@@ -27,6 +28,11 @@ __pycache__/
 qwen3-8b-int2-*/
 qwen3-8b-int2-stage2/
 qwen3-8b-int2-stage3/
+qwen3-8b-nf4-hadamard/
+qwen3-8b-nf4-hadamard-*/
+
+# Tokenized calibration cache (calib_dataset.py)
+calib_cache/
 
 # Standalone model weight files
 *.safetensors
@@ -34,3 +40,6 @@ qwen3-8b-int2-stage3/
 
 # Cloned reference repository
 LittleBit/
+
+# Run logs and benchmark JSON (already-tracked older logs stay tracked)
+logs/
