@@ -33,6 +33,8 @@ qwen3-8b-int2-stage2/
 qwen3-8b-int2-stage3/
 qwen3-8b-nf4-hadamard/
 qwen3-8b-nf4-hadamard-*/
+qwen3-8b-nf4-stage5/
+qwen3-8b-nf4-stage5-*/
 
 # Tokenized calibration cache (calib_dataset.py)
 calib_cache/

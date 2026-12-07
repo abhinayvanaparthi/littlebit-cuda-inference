@@ -1,8 +1,10 @@
 # Project Handoff: Little Bit — Local Quantized Qwen3-8B Engine on 4 GB VRAM
 
-> **STATUS (2026-12-07): Stage 4 runtime, Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU `lm_head` +
-> Q8 KV cache (default 2560 tokens) + tensor-core prefill. NEXT: Phase 2 accuracy work (§5) or Phase 3 Web UI — ask
-> the user. Do not launch the 25-minute quantization from Claude; do not `git push` without asking.**
+> **STATUS (2026-12-08): Stage 5 (damped GPTAQ, recipe Bd, no C2) quantizer path ready and smoke-verified (§4d
+> "Stage 5 prep"); the full 36-layer run into `./qwen3-8b-nf4-stage5/` is the user's to launch (~40 min). Stage 4
+> (`./qwen3-8b-nf4-hadamard/`) stays the active checkpoint until Stage 5 passes every check. Stage 4 runtime,
+> Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU `lm_head` + Q8 KV cache (default 2560 tokens) + tensor-core
+> prefill. Do not launch quantizations from Claude; do not `git push` without asking.**
 
 ## 1. What This Project Is About
 **Little Bit** (`D:\Personal Projects\Little Bit`, branch `feat/int2-group-scales`) is a local-first, custom-quantized LLM inference engine built to run **Qwen3-8B** (normally ~16 GB in FP16) entirely offline on a **4.0 GB VRAM NVIDIA RTX 3050 Ti** laptop GPU (Intel i5 11th Gen, 16 GB RAM, Windows/PowerShell, compiled via Visual Studio 2022 `.\run_with_msvc.bat`).
@@ -286,6 +288,76 @@ less prefill peak (or a smaller prefill chunk at 512 → measure).
 
 ---
 
+## 4d. Phase 2 diagnostic — real tasks, KL blame, zero-VRAM recipe shootout (2026-12-08)
+
+### Real-task scorecard (`eval_tasks_fp16_vs_nf4.py` → logs/eval_tasks.{log,json}, ~50 min)
+Problems never seen by the quantizer (MBPP test / GSM8K test, minus the held-out split's documents). FP16 = exact
+greedy output of the untouched model without 16 GB of VRAM: Stage 4 drafts, the layer-streamed original verifies
+every drafted token in one batched prefill (~25 s/pass), the first FP16-disagreeing token is kept and Stage 4
+redrafts (48-token window); 14 rounds until FP16 confirmed every answer. Answers stop at the first closed code block
+/ final boxed answer for both models. MBPP scored by running its 3 asserts (`python -I`, 10 s timeout).
+
+| | Stage 4 | FP16 | identical answers |
+|---|---|---|---|
+| MBPP, 20 problems, no thinking | 11/20 | 11/20 (1 discordant each way) | 3/20 |
+| GSM8K, 10 problems, no thinking | 8/10 | 10/10 (both misses are reasoning slips; McNemar p = 0.5) | 1/10 |
+| GSM8K, thinking (T 0.6 / top-p 0.95 / top-k 20) | 7/10 (mean 1,528 tokens, 20.6 tok/s) | — | — |
+- The 3 thinking misses all hit the 2,300-token budget (cache 2560 − prompt); not loops (99–100 % unique text) —
+  long deliberation on the same ambiguous problems Stage 4 missed without thinking. Answers diverge from FP16 early
+  (median token ~15, often at a near-tie): task-level identity is not a useful bar, pass rates are.
+
+### KL blame (`blame_nf4_layers.py` → logs/blame_nf4_layers.{log,json}, 17 min)
+Fake-quant ablation (checkpoint NF4 weights, un-rotated, in stock HF layers; one streaming pass carries 44 residual
+variants). "all" reproduces the runtime exactly: KL 0.0349, code PPL +1.96 %, prose −2.79 %.
+- Projection types (all layers): gate 0.0095, down 0.0090, up 0.0066, o 0.0026, v 0.0022, q 0.0010, k 0.0008 → the
+  MLP is ~75 %; code PPL: down +1.21 %, gate +0.86 %, up +0.53 %.
+- Single layers: **layer 0 alone 0.0054 (15 % of all), almost all prose (prose KL 0.020, prose PPL −3.2 %)**; layers
+  1–3 the same prose-only pattern; mid layers 9–15 and 24 ~0.001 each and carry the code KL. Quantizing layers 0–3
+  *together* costs 0.0129 (2× the sum of their single-layer KLs): each GPTQ layer is fitted to the drifted inputs of
+  the one before (target W X_q), so the drift compounds — this is the prose "PPL drops while KL is worst" anomaly.
+
+### Recipe shootout (`shootout_nf4_recipes.py`, 4-layer subsets re-quantized, rest FP16; base reproduces the checkpoint bit-exactly)
+| Recipe | Layers 0–3: KL (prose / C4-web*) | vs base | Layers 11–14: KL (code) | vs base | extra VRAM | decode |
+|---|---|---|---|---|---|---|
+| base (Stage 4) | 0.0178 (0.0495 / 0.0374) | — | 0.00353 (0.00433) | — | 0 | — |
+| A broad calib (C4, code ×2, 256×512) | 0.0086 † | −33 % | 0.00401 (0.00474) | +13 % | 0 | 0 |
+| B GPTAQ (target W X_fp) | 0.00078 (0.0010 / 0.00075) | −96 % | 0.00430 (0.00554) | **+22 %** | 0 | 0 |
+| **Bd** GPTAQ, 10 % damping on the correction | 0.00068 (0.0009 / 0.00075) | −96 % | 0.00361 (0.00487) | +2 % | 0 | 0 |
+| C1 fitted LUT per linear | 0.0071 † | −45 % | — | — | 0 (LUT buffer exists) | 0 |
+| C2 CD polish + scale refit | 0.0039 † | −70 % | 0.00333 (0.00421) | −6 % | 0 | 0 |
+| **BdC2** | **0.00058** (0.0009 / 0.00059) | **−97 %** | 0.00375 (0.00462) | +6 % | 0 | 0 |
+| AB broad calib + GPTAQ | 0.0080 (0.0231 / 0.0155) | −55 % | — | — | 0 | 0 |
+| ABC | 0.0015 † | −88 % | 0.00383 (0.00464) | +9 % | 0 | 0 |
+| D down_proj G=64 | 0.0117 † | −9 % | 0.00368 (0.00459) | +4 % | **27 MiB** (> 25 cap) | ~−0.4 % bytes read, kernel change |
+\* C4 validation shard 1 (8 × 512, never in any calibration), run `_L0-3_web`; † from the first L0-3 run (32-seq
+held-out without C4; base there 0.01286). Mid-block differences under ±10 % are noise (D, strictly finer, scores worse).
+- **GPTAQ fixes the early-layer drift on unseen web prose too** (web KL −98 %, web PPL −2.97 % → −0.04 %): general,
+  not a wikitext artifact. Undamped it over-fits mid layers (+22 %); 10 % damping on W (C − H) H⁻¹ makes it neutral.
+- Broader calibration loses in both blocks and blunts GPTAQ (AB 10× worse than B) — rejected.
+- Mid/late layers (the code gap): nothing tested beats noise; the remaining error there is the NF4-G128 floor.
+- Projection (linear, unverified): removing ~0.012 of the 0.035 → full-model KL ≈ 0.022–0.024, prose KL 0.071 →
+  ~0.02–0.03, prose PPL anomaly gone, top-1 94.8 % → ~96 %; code PPL +1.96 % → ~+1.8 % (little change).
+
+### Stage 5 prep (done; user decision: Bd only, no C2 / A / D)
+- `quantize_qwen3_nf4_hadamard.py --gptaq --gptaq-damp 0.1 --out-dir ./qwen3-8b-nf4-stage5`: FP16 twin layer parked
+  in CPU RAM + FP16 teacher stream; C = Σ x_fp x_qᵀ collected in its own pass per linear (twin on the GPU, both
+  `down_proj`s parked for the 12288-wide pass); `gptaq_target` now lives in the quantizer (lower-peak, bit-identical to
+  the shootout's version: `test_shootout_solvers.py` [5]) and the shootout imports it. Refuses to write into a
+  directory that already holds a checkpoint (`--overwrite`). Metadata `gptaq: {enabled, damp: 0.1, recipe: Bd}`.
+- 2-layer smoke (`--max-layers 2 --out-dir ./qwen3-8b-nf4-stage5-smoke`, logs/quant_stage5_smoke.log): 2.3 min,
+  ~65 s/layer (Stage 4 ~37 s → full run ~40 min), peak **1.74 GiB** (fwd_C_down; other phases ≤ 1.46) < 1.8 cap.
+  `shootout_nf4_recipes.py --layers 0,1 --recipes Bd --check-ckpt ./qwen3-8b-nf4-stage5-smoke`: all 8 fused linears
+  **100.000 % bit-identical** to the shootout's Bd weights (rel. diff 0).
+- Eval plumbing: `--checkpoint-dir` on `bench_fp16_vs_nf4.py` (NF4 hidden-state cache now per checkpoint, so `--reuse`
+  only reuses the FP16/BF16 references), `eval_nf4.py`, `eval_tasks_fp16_vs_nf4.py` (+ `--fp16-from
+  logs/eval_tasks.json`: reuse the FP16 answers, skip the ~14 min of FP16 streaming rounds (14 rounds); "identical" judged on
+  text); `run_qwen3_nf4.py` / `calibrate_kv_center.py` already had it.
+- Acceptance for promoting Stage 5 (then point `DEFAULT_CKPT` / the hard-coded bench paths at it): held-out KL below
+  Stage 4's 0.0349 with no domain worse (code PPL not above +1.96 %), MBPP ≥ 11/20 and GSM8K ≥ 8/10 greedy,
+  same VRAM (3.55 GB load, 2560 Q8 context) and decode tok/s, `eval_nf4.py` answers sane.
+
+---
+
 ## 5. Roadmap: Completed vs. Remaining Upgrades
 **User Requirement**: Do NOT trade away accuracy or runtime performance; long upfront calibration runs (~50 min) or kernel rewrites are completely acceptable. Original order was Phase 1 (Speed) → Phase 2 (Accuracy) → Phase 3 (Web UI); the user chose to upgrade the weight format first (Stage 4) and build its runtime **fused from day 1**, which also delivers Phase 1 item 2.
 
@@ -304,6 +376,8 @@ less prefill peak (or a smaller prefill chunk at 512 → measure).
 - [x] Stage 4 vs untouched Qwen3-8B on the held-out split: Δ PPL −0.21 %, KL 0.035, top-1 agreement 94.8 % (§4b).
 - [x] Phase 1C Upgrade A: Q8 KV cache (centered + Hadamard-rotated keys, exact transform) → 73 KiB/token, default context 1024 → **2560** with zero WDDM spill, held-out KL 1.4e-4, greedy 900/900 identical (§4c).
 - [x] Phase 1C Upgrade B: tensor-core prefill (tiled NF4 unpack into an 8 MiB scratch + cuBLAS fp16 GEMM, fp32 accumulate) → prefill **~84 → 480–610 tok/s** at 512–2000 tokens, 1.7–1.9× on chat-length prompts, next token identical on all prompts, held-out at the measured noise floor (§4c).
+- [x] Phase 2 diagnostic (§4d): real-task scorecard (MBPP 11/20 = FP16, GSM8K 8/10 vs 10/10), KL blame, recipe shootout → Stage 5 = Bd.
+- [x] Stage 5 quantizer path (`--gptaq --gptaq-damp 0.1`), 2-layer smoke 1.74 GiB peak, bit-identical to shootout Bd.
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
 ### Remaining — Speed
@@ -311,6 +385,8 @@ less prefill peak (or a smaller prefill chunk at 512 → measure).
 2. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
 ### Remaining — Accuracy & Representation
+0. **Stage 5 re-quantization with damped GPTAQ (Bd)** — measured −96 % KL on layers 0–3 at 0 VRAM (§4d); quantizer
+   path done + smoke bit-exact vs the shootout, full run + evals pending (user-run, §4d "Stage 5 prep").
 1. **Mixed-Precision Top ~0.5%–1% FP16 Outlier Split (SpQR / SqueezeLLM style)** — may matter less after Hadamard incoherence; measure first.
 2. **Multi-Level Low-Rank Residual (`W ≈ W_q + U @ V`) + Layer-Wise Distillation**.
 3. (Superseded: Stage 4 NF2/Lloyd-Max 4-level codebook — replaced by NF4 G128.)
@@ -325,10 +401,11 @@ less prefill peak (or a smaller prefill chunk at 512 → measure).
 - `run_qwen3_int2.py`: Main INT2 loader and benchmark runner.
 - `quantize_qwen3_int2_gptq.py`: Stage 3 GPTQ quantizer.
 - `eval_int2.py`: 3-question chat-template ability test (Stage 3).
-- Stage 4: `quantize_qwen3_nf4_hadamard.py` (full run, ~25 min; `--max-layers 2 --output-dir ./qwen3-8b-nf4-hadamard-smoke` for a smoke checkpoint), `run_qwen3_nf4.py`, `eval_nf4.py`, `cuda_nf4_hadamard_ops.py` (+ `.cu`, `_binding.cpp`), `calib_dataset.py`.
+- Stage 4: `quantize_qwen3_nf4_hadamard.py` (full run, ~25 min; `--max-layers 2 --output-dir ./qwen3-8b-nf4-hadamard-smoke` for a smoke checkpoint; Stage 5: `--gptaq --gptaq-damp 0.1 --out-dir ./qwen3-8b-nf4-stage5`, ~40 min), `run_qwen3_nf4.py`, `eval_nf4.py`, `cuda_nf4_hadamard_ops.py` (+ `.cu`, `_binding.cpp`), `calib_dataset.py`.
 - Stage 4 tests: `test_nf4_kernel.py` (kernel exactness + latency), `test_nf4_smoke.py` (2-layer end-to-end), `bench_layer0_formats.py --calib legacy|diverse` (format shootout).
 - Phase 1B: `run_qwen3_nf4.py [--max-cache-len 1024] [--no-cuda-graph]`, `eval_nf4.py` (same flags); `cuda_decode_attn.cu` (+ `_binding.cpp`, `cuda_decode_attn_ops.py`, builds into `build_cuda_decode_attn/`); `test_decode_attn_kernel.py` (kernel vs fp32 SDPA, graph replay, latency); `bench_nf4_graph.py [--steps 300] [--cache-lens 1024,2048]` (parity + speed + Windows VRAM counters, ~7 min); `check_nf4_attn_precision.py` (vs fp32/fp64 attention); `profile_nf4_decode.py [--skip-candidates]` (per-category decode profile).
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
+- Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
-- Quality vs the original: `bench_fp16_vs_nf4.py [--reuse]` (FP16 + BF16 layer-streamed reference vs Stage 4 on 32 × 512 held-out: PPL, KL, top-1 agreement per domain; ~5 min, hidden states cached in `calib_cache/`).
+- Quality vs the original: `bench_fp16_vs_nf4.py [--checkpoint-dir D] [--reuse] [--log L]` (FP16 + BF16 layer-streamed reference vs Stage 4 on 32 × 512 held-out: PPL, KL, top-1 agreement per domain; ~5 min, hidden states cached in `calib_cache/`).
 - `ROADMAP_INT2.md`: Condensed project roadmap.

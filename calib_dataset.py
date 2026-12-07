@@ -33,6 +33,9 @@ MAX_DOC_TOKENS = 512   # cap per document so long articles/dialogues cannot domi
 
 # sequences per domain (calibration, held-out)
 DEFAULT_MIX = {"prose": (40, 8), "chat": (40, 8), "code": (24, 8), "math": (24, 8)}
+# Broader calibration candidate (shootout_nf4_recipes.py, "Option A"): 256 x 512, web prose (C4) instead of
+# wikitext, and code doubled with Python instruction chats. Calibration only (held-out stays DEFAULT_MIX's).
+BROAD_MIX = {"web": (64, 0), "chat": (64, 0), "code": (32, 0), "codechat": (32, 0), "math": (64, 0)}
 
 SOURCES = {
     "wikitext": ("Salesforce/wikitext", {"train": ["wikitext-2-raw-v1/train-00000-of-00001.parquet"],
@@ -44,7 +47,10 @@ SOURCES = {
                                                 "test": ["full/test-00000-of-00001.parquet"]}),
     "gsm8k": ("openai/gsm8k", {"train": ["main/train-00000-of-00001.parquet"],
                                "test": ["main/test-00000-of-00001.parquet"]}),
+    "pycode": ("iamtarun/python_code_instructions_18k_alpaca",
+               {"train": ["data/train-00000-of-00001-8b6e212f3e1ece96.parquet"]}),
 }
+C4_SHARD = ("allenai/c4", "en/c4-validation.00000-of-00008.json.gz")
 
 
 def _rows(source, split):
@@ -56,6 +62,37 @@ def _rows(source, split):
         path = hf_hub_download(repo, fn, repo_type="dataset")
         rows.extend(pq.read_table(path).to_pylist())
     return rows
+
+
+def _c4_docs(limit=20000):
+    import gzip
+    from huggingface_hub import hf_hub_download
+    docs = []
+    with gzip.open(hf_hub_download(C4_SHARD[0], C4_SHARD[1], repo_type="dataset"), "rt", encoding="utf-8") as f:
+        for line in f:
+            t = json.loads(line)["text"]
+            if len(t) > 200:
+                docs.append(t)
+            if len(docs) >= limit:
+                break
+    return docs
+
+
+def load_c4_heldout(tokenizer, n_seqs, seq_len=512, seed=4321):
+    """n_seqs x seq_len of C4 web text from validation shard 1 (calibration's BROAD_MIX uses shard 0): a general-prose
+    held-out set that no calibration set has seen."""
+    import gzip
+    from huggingface_hub import hf_hub_download
+    docs = []
+    with gzip.open(hf_hub_download("allenai/c4", "en/c4-validation.00001-of-00008.json.gz", repo_type="dataset"),
+                   "rt", encoding="utf-8") as f:
+        for line in f:
+            t = json.loads(line)["text"]
+            if len(t) > 200:
+                docs.append(t)
+            if len(docs) >= 4000:
+                break
+    return _pack(docs, False, tokenizer, n_seqs, seq_len, seed)[0]
 
 
 def _wikitext_articles(split):
@@ -94,6 +131,17 @@ def _documents(domain, split, tok, seed):
             tests = "\n".join(r["test_list"])
             docs.append(f'"""\n{r["text"].strip()}\n"""\n\n{r["code"].strip()}\n\n\n{tests}\n')
         return docs, False
+    if domain == "web":
+        assert split == "calib"
+        return _c4_docs(), False
+    if domain == "codechat":
+        assert split == "calib"
+        docs = []
+        for r in _rows("pycode", "train"):
+            inp = (r["input"] or "").strip()
+            q = r["instruction"].strip() + (f"\n\nInput: {inp}" if inp else "")
+            docs.append(_chat(tok, [{"role": "user", "content": q}, {"role": "assistant", "content": r["output"]}]))
+        return docs, True
     if domain == "math":
         rows = _rows("gsm8k", "train" if split == "calib" else "test")
         return [_chat(tok, [{"role": "user", "content": r["question"]},
@@ -161,7 +209,10 @@ def load_calibration(tokenizer, mix=None, seq_len=512, seed=1234, verbose=True):
             if verbose:
                 print(f"[calib] {domain:<5} {split:<7}: {n:3d} x {seq_len} tokens from {used} documents")
     out["calib"] = torch.cat(out["calib"])
-    out["heldout"] = torch.cat(out["heldout"])
+    out["heldout"] = torch.cat(out["heldout"]) if out["heldout"] else None
+    if out["heldout"] is None:                       # calibration-only mix: check against the default held-out
+        out["heldout"] = load_calibration(tokenizer, verbose=False)["heldout"]
+        out["heldout_domains"] = load_calibration(tokenizer, verbose=False)["heldout_domains"]
     out["meta"] = json.loads(key)
     out["meta"]["ngram32_overlap_calib_heldout"] = _ngram_overlap(out["calib"], out["heldout"])
     torch.save(out, path)

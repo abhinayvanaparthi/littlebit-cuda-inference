@@ -17,11 +17,22 @@ VRAM: the FP16 layer is parked in CPU RAM during every GPTQ solve and Hessians a
 so the peak (down_proj Cholesky: 2 x 576 MiB + W) stays under the 1.8 GB cap; it is measured per layer.
 RAM: calibration activations (128 x 512 x 4096 FP16 = 512 MB) x3 + one 8-layer shard buffer.
 
+Stage 5 (--gptaq, shootout recipe "Bd"): GPTAQ asymmetric target. Each linear is quantized towards
+  W* = W + W (C - H) (H + d I)^-1,  H = sum x_q x_q^T,  C = sum x_fp x_q^T,  d = --gptaq-damp x mean(diag H)
+(x_q: the linear's input in the partially quantized model, x_fp: its input in the untouched model on the FP16
+residual stream), i.e. W* is the unquantized weight that best maps x_q to the FP16 output W x_fp; then ordinary GPTQ of
+W* on H (1% damping) as above. An untouched FP16 twin of each layer (parked in CPU RAM) advances the FP16 stream and
+supplies x_fp; C is collected in its own pass with the twin on the GPU (both down_proj weights parked for the
+12288-wide pass): measured peak 1.74 GiB in that pass (fwd_C_down; Stage 4's max is fwd_Hdown 1.46 GiB), ~65 s per
+layer (Stage 4: ~37 s). RAM: + the FP16 stream (512 MB) + the parked twin (0.4 GB). Same runtime format as Stage 4.
+
 Output ./qwen3-8b-nf4-hadamard/ (gitignored): model-layers-XX-YY.safetensors shards, model-embed-head.safetensors,
 model.safetensors.index.json (metadata: format, seeds, calibration, per-layer stats) + config/tokenizer files.
 
 Run:  .\\run_with_msvc.bat quantize_qwen3_nf4_hadamard.py                (all 36 layers)
       .\\run_with_msvc.bat quantize_qwen3_nf4_hadamard.py --max-layers 2 --output-dir ./qwen3-8b-nf4-hadamard-smoke
+Stage 5: .\\run_with_msvc.bat quantize_qwen3_nf4_hadamard.py --gptaq --gptaq-damp 0.1 --out-dir ./qwen3-8b-nf4-stage5
+An output directory that already holds a checkpoint is refused unless --overwrite is given.
 """
 
 import argparse
@@ -138,6 +149,32 @@ def gptq_nf4(W_cpu, Hr_cpu, lut, blocksize=128, damp_ratio=0.01):
 
 
 @torch.no_grad()
+def gptaq_target(W_cpu, H_cpu, C_cpu, damp_ratio=0.01):
+    """W* = W C H^-1 = W + W (C - H) H^-1: the unquantized weight that best maps X_q to the FP16 output W X_fp.
+    Damping only enters the correction term, so W* = W exactly when the inputs agree (C = H, e.g. layer 0 q/k/v).
+    Peak device memory ~2 x W + 2 x K^2 (gate_up: 0.85 GiB); K > CPU_CHOLESKY_ABOVE_K runs on the CPU. The final
+    add runs on the CPU (fp32 add is correctly rounded on both devices, so the result is the same bits)."""
+    K = H_cpu.shape[0]
+    dev = "cpu" if K > CPU_CHOLESKY_ABOVE_K else DEV
+    Hd = H_cpu.clone()
+    Hd.diagonal().add_(damp_ratio * Hd.diagonal().mean())
+    L = torch.linalg.cholesky(Hd.to(dev))
+    del Hd
+    D = (C_cpu - H_cpu).to(dev)
+    WD = W_cpu.to(dev) @ D                                                  # [N, K]
+    del D
+    WDt = WD.T.contiguous()
+    del WD
+    X = torch.cholesky_solve(WDt, L)                                        # H^-1 (W (C - H))^T
+    del WDt, L
+    out = W_cpu + X.T.cpu()
+    del X
+    if dev != "cpu":
+        torch.cuda.empty_cache()
+    return out
+
+
+@torch.no_grad()
 def finalize_weight(codes, scales, lut, rot, W_orig_cpu, H_cpu, chunk=1024):
     """Dequantize + un-rotate in row chunks (bounded VRAM). Returns (W_hat fp16 GPU [N, K], metrics)."""
     N, K = codes.shape
@@ -166,19 +203,26 @@ def finalize_weight(codes, scales, lut, rot, W_orig_cpu, H_cpu, chunk=1024):
 def main():
     ap = argparse.ArgumentParser(description="Stage 4 NF4 + Hadamard GPTQ quantizer for Qwen3-8B")
     ap.add_argument("--repo-id", default="Qwen/Qwen3-8B")
-    ap.add_argument("--output-dir", default="./qwen3-8b-nf4-hadamard")
+    ap.add_argument("--output-dir", "--out-dir", dest="output_dir", default="./qwen3-8b-nf4-hadamard")
     ap.add_argument("--max-layers", type=int, default=None)
     ap.add_argument("--micro-batch", type=int, default=4)
     ap.add_argument("--blocksize", type=int, default=128)
     ap.add_argument("--seed", type=int, default=20261206, help="base seed for the per-layer sign vectors")
     ap.add_argument("--layers-per-shard", type=int, default=8)
     ap.add_argument("--vram-cap-gb", type=float, default=1.8)
+    ap.add_argument("--gptaq", action="store_true", help="Stage 5: GPTAQ asymmetric target (W* from H and C = X_fp X_q^T)")
+    ap.add_argument("--gptaq-damp", type=float, default=0.1, help="damping of the GPTAQ correction, x mean(diag H)")
+    ap.add_argument("--overwrite", action="store_true", help="allow writing into a directory that holds a checkpoint")
     args = ap.parse_args()
+    if os.path.exists(os.path.join(args.output_dir, "model.safetensors.index.json")) and not args.overwrite:
+        raise SystemExit(f"{args.output_dir} already holds a checkpoint; pick another --out-dir or pass --overwrite")
 
     t_start = time.perf_counter()
     os.makedirs(args.output_dir, exist_ok=True)
     print("=" * 96)
-    print("STAGE 4 QUANTIZER: randomized Hadamard(128) + NF4 G=128 + Blocked GPTQ (actorder)")
+    print("STAGE 5 QUANTIZER: randomized Hadamard(128) + NF4 G=128 + GPTAQ target (damp "
+          f"{args.gptaq_damp:g}) + Blocked GPTQ (actorder)" if args.gptaq else
+          "STAGE 4 QUANTIZER: randomized Hadamard(128) + NF4 G=128 + Blocked GPTQ (actorder)")
     print(f"Output: {os.path.abspath(args.output_dir)}")
     print("=" * 96)
 
@@ -205,6 +249,7 @@ def main():
         emb = f.get_tensor("model.embed_tokens.weight").to(torch.float16)
     inps = F.embedding(calib, emb)
     del emb
+    xf = inps.clone() if args.gptaq else None          # GPTAQ teacher stream: residuals of the untouched model
     print(f"[calib] layer-0 inputs {tuple(inps.shape)} ({inps.numel() * 2 / MIB:.0f} MiB CPU)")
 
     rope = Qwen3RotaryEmbedding(cfg).to(DEV)
@@ -232,9 +277,9 @@ def main():
         print(f"      wrote {name} ({sum(t.numel() * t.element_size() for t in shard_buf.values()) / MIB:.0f} MiB)")
         shard_buf, shard_first = {}, last_layer + 1
 
-    def quantize_into(layer, li, name, W_parts, H_cpu, out_prefix):
+    def quantize_into(layer, li, name, W_parts, H_cpu, out_prefix, C_cpu=None):
         """Rotate + GPTQ a (possibly fused) weight, store packed tensors, write dequantized weights back.
-        H_cpu: Hessian in CPU RAM (callers move it off the GPU first)."""
+        H_cpu: Hessian in CPU RAM (callers move it off the GPU first). C_cpu: GPTAQ cross term (CPU) or None."""
         seed = sign_seed(args.seed, li, name)
         signs = random_signs(W_parts[0][1].weight.shape[1], seed)
         rot = BlockRHT(signs)
@@ -242,7 +287,9 @@ def main():
         layer.to("cpu")                                    # park the FP16 layer for the whole solve
         torch.cuda.empty_cache()
         Hr = rot.conj(H_cpu)                               # CPU
-        Wr = rot.fwd(W_orig)                               # CPU
+        W_t = gptaq_target(W_orig, H_cpu, C_cpu, args.gptaq_damp) if C_cpu is not None else W_orig
+        Wr = rot.fwd(W_t)                                  # CPU
+        del W_t
         codes, scales = gptq_nf4(Wr, Hr, lut, blocksize=args.blocksize)
         del Wr, Hr
         W_hat, metrics = finalize_weight(codes, scales, lut, rot, W_orig, H_cpu)   # original space, fp16
@@ -261,12 +308,8 @@ def main():
         torch.cuda.empty_cache()
         return {**metrics, "seed": seed}
 
-    print(f"\n[quant] {n_layers} layers, {S} x {T} calibration tokens, micro-batch {mb}, "
-          f"VRAM cap {args.vram_cap_gb:.1f} GB")
-    for li in range(n_layers):
-        t0 = time.perf_counter()
-        torch.cuda.reset_peak_memory_stats()
-        layer = Qwen3DecoderLayer(cfg, layer_idx=li).to(device=DEV, dtype=torch.float16).eval()
+    def load_layer(li, device):
+        layer = Qwen3DecoderLayer(cfg, layer_idx=li).to(device=device, dtype=torch.float16).eval()
         prefix = f"model.layers.{li}."
         for sf in sorted({wmap[k] for k in wmap if k.startswith(prefix)}):
             with safe_open(hf_hub_download(args.repo_id, sf, local_files_only=True), framework="pt", device="cpu") as f:
@@ -276,7 +319,16 @@ def main():
                         parts = k[len(prefix):].split(".")
                         for p in parts[:-1]:
                             mod = getattr(mod, p)
-                        getattr(mod, parts[-1]).data.copy_(f.get_tensor(k).to(DEV, torch.float16))
+                        getattr(mod, parts[-1]).data.copy_(f.get_tensor(k).to(device, torch.float16))
+        return layer
+
+    print(f"\n[quant] {n_layers} layers, {S} x {T} calibration tokens, micro-batch {mb}, "
+          f"VRAM cap {args.vram_cap_gb:.1f} GB")
+    for li in range(n_layers):
+        t0 = time.perf_counter()
+        torch.cuda.reset_peak_memory_stats()
+        layer = load_layer(li, DEV)
+        twin = load_layer(li, "cpu") if args.gptaq else None   # untouched FP16 copy (teacher), parked in CPU RAM
         attn, mlp = layer.self_attn, layer.mlp
         stats = {"layer": li}
         Hbox = {}
@@ -303,6 +355,51 @@ def main():
             return attn(hidden_states=layer.input_layernorm(x), attention_mask=None,
                         position_embeddings=pe, position_ids=pos)[0]
 
+        # GPTAQ: a linear's input in layer `lyr` (quantized layer on inps, or the FP16 twin on xf)
+        def in_qkv(lyr, x):
+            return lyr.input_layernorm(x)
+
+        def attn_out(lyr, x):
+            return lyr.self_attn(hidden_states=lyr.input_layernorm(x), attention_mask=None,
+                                 position_embeddings=pe, position_ids=pos)[0]
+
+        def in_o(lyr, x):
+            box = {}
+            h = lyr.self_attn.o_proj.register_forward_pre_hook(lambda m, a: box.__setitem__("x", a[0]))
+            attn_out(lyr, x)
+            h.remove()
+            return box["x"]
+
+        def in_gu(lyr, x):
+            return lyr.post_attention_layernorm(x + attn_out(lyr, x))
+
+        def in_down(lyr, x):                   # == Qwen3MLP.forward up to down_proj
+            h = in_gu(lyr, x)
+            return lyr.mlp.act_fn(lyr.mlp.gate_proj(h)) * lyr.mlp.up_proj(h)
+
+        def collect_C(dim, in_fn, park_down=False):
+            """C = sum x_fp x_q^T over the calibration set (CPU result). x_q from this layer (already-quantized
+            linears included) on the quantized stream, x_fp from the untouched twin on the FP16 stream."""
+            if not args.gptaq:
+                return None
+            twin.to(DEV)
+            if park_down:                      # the 12288-wide pass needs neither down_proj (-0.19 GiB)
+                layer.mlp.down_proj.to("cpu")
+                twin.mlp.down_proj.to("cpu")
+            torch.cuda.empty_cache()
+            C = torch.zeros(dim, dim, device=DEV)
+            for b in range(0, S, mb):
+                a = in_fn(layer, inps[b:b + mb].to(DEV)).reshape(-1, dim).float()
+                f = in_fn(twin, xf[b:b + mb].to(DEV)).reshape(-1, dim).float()
+                C.addmm_(f.T, a)
+                del a, f
+            Cc = C.cpu()
+            del C
+            twin.to("cpu")
+            layer.to(DEV)
+            torch.cuda.empty_cache()
+            return Cc
+
         # 1) FP16 reference outputs + H_qkv
         new_H(cfg.hidden_size)
         hk = attn.q_proj.register_forward_pre_hook(acc_H)
@@ -312,9 +409,14 @@ def main():
             ref[b:b + mb] = (out[0] if isinstance(out, tuple) else out).cpu()
         hk.remove()
         mark("fwd_ref_Hqkv")
+        H_cpu = to_cpu()
+        C_cpu = collect_C(cfg.hidden_size, in_qkv)
+        if args.gptaq:
+            mark("fwd_C_qkv")
         stats["qkv"] = quantize_into(layer, li, "self_attn.qkv_proj",
-                                     [("q", attn.q_proj), ("k", attn.k_proj), ("v", attn.v_proj)], to_cpu(),
-                                     f"model.layers.{li}.self_attn.qkv_proj")
+                                     [("q", attn.q_proj), ("k", attn.k_proj), ("v", attn.v_proj)], H_cpu,
+                                     f"model.layers.{li}.self_attn.qkv_proj", C_cpu)
+        del H_cpu, C_cpu
         mark("gptq_qkv")
 
         # 2) H_o (after quantized qkv)
@@ -324,8 +426,13 @@ def main():
             attn_fwd(x)
         hk.remove()
         mark("fwd_Ho")
-        stats["o"] = quantize_into(layer, li, "self_attn.o_proj", [("o", attn.o_proj)], to_cpu(),
-                                   f"model.layers.{li}.self_attn.o_proj")
+        H_cpu = to_cpu()
+        C_cpu = collect_C(q_rows, in_o)
+        if args.gptaq:
+            mark("fwd_C_o")
+        stats["o"] = quantize_into(layer, li, "self_attn.o_proj", [("o", attn.o_proj)], H_cpu,
+                                   f"model.layers.{li}.self_attn.o_proj", C_cpu)
+        del H_cpu, C_cpu
         mark("gptq_o")
 
         # 3) H_gate_up (after quantized attention)
@@ -335,8 +442,13 @@ def main():
             H.addmm_(h.T, h)
         del H, h
         mark("fwd_Hgu")
+        H_cpu = to_cpu()
+        C_cpu = collect_C(cfg.hidden_size, in_gu)
+        if args.gptaq:
+            mark("fwd_C_gu")
         stats["gate_up"] = quantize_into(layer, li, "mlp.gate_up_proj", [("gate", mlp.gate_proj), ("up", mlp.up_proj)],
-                                         to_cpu(), f"model.layers.{li}.mlp.gate_up_proj")
+                                         H_cpu, f"model.layers.{li}.mlp.gate_up_proj", C_cpu)
+        del H_cpu, C_cpu
         mark("gptq_gate_up")
 
         # 4) H_down (after quantized gate/up)
@@ -346,8 +458,13 @@ def main():
             mlp(layer.post_attention_layernorm(x + attn_fwd(x)))
         hk.remove()
         mark("fwd_Hdown")
-        stats["down"] = quantize_into(layer, li, "mlp.down_proj", [("down", mlp.down_proj)], to_cpu(),
-                                      f"model.layers.{li}.mlp.down_proj")
+        H_cpu = to_cpu()
+        C_cpu = collect_C(cfg.intermediate_size, in_down, park_down=True)
+        if args.gptaq:
+            mark("fwd_C_down")
+        stats["down"] = quantize_into(layer, li, "mlp.down_proj", [("down", mlp.down_proj)], H_cpu,
+                                      f"model.layers.{li}.mlp.down_proj", C_cpu)
+        del H_cpu, C_cpu
         mark("gptq_down")
         torch.cuda.empty_cache()
 
@@ -361,6 +478,13 @@ def main():
             sig += (r - x.float()).pow(2).double().sum().item()
             inps[b:b + mb] = out.cpu()
         del ref
+        if args.gptaq:                                     # advance the FP16 teacher stream through the twin
+            twin.to(DEV)
+            for b in range(0, S, mb):
+                out = twin(xf[b:b + mb].to(DEV), attention_mask=None, position_embeddings=pe, position_ids=pos)
+                xf[b:b + mb] = (out[0] if isinstance(out, tuple) else out).cpu()
+            del out
+            twin.to("cpu")
         for nm in ("input_layernorm", "post_attention_layernorm"):
             shard_buf[f"model.layers.{li}.{nm}.weight"] = getattr(layer, nm).weight.data.cpu().clone()
         shard_buf[f"model.layers.{li}.self_attn.q_norm.weight"] = attn.q_norm.weight.data.cpu().clone()
@@ -377,7 +501,7 @@ def main():
               f"oSQNR qkv/o/gu/down {stats['qkv']['out_sqnr_db']:.1f}/{stats['o']['out_sqnr_db']:.1f}/"
               f"{stats['gate_up']['out_sqnr_db']:.1f}/{stats['down']['out_sqnr_db']:.1f} dB | "
               f"out std {stats['out_std']:.3f} | peak {peak:.2f} GiB{flag}", flush=True)
-        del layer, attn, mlp
+        del layer, attn, mlp, twin
         torch.cuda.empty_cache()
         if (li + 1) % args.layers_per_shard == 0 or li == n_layers - 1:
             flush_shard(li)
@@ -405,6 +529,9 @@ def main():
         "sign_seed": f"base_seed + 1000 * layer + slot {SIGN_SLOTS}",
         "base_seed": args.seed,
         "gptq": {"actorder": True, "blocksize": args.blocksize, "damp": 0.01, "clip_alphas": "linspace(0.5,1,11)"},
+        "gptaq": ({"enabled": True, "damp": args.gptaq_damp, "recipe": "shootout Bd",
+                   "target": "W* = W + W (C - H)(H + damp mean(diag H) I)^-1, H = X_q X_q^T, C = X_fp X_q^T"}
+                  if args.gptaq else {"enabled": False}),
         "calibration": {**data["meta"], "sequences": S, "seq_len": T,
                         "distinct_tokens": int(len(torch.unique(calib))),
                         "mix": {d: data["calib_domains"].count(d) for d in dict.fromkeys(data["calib_domains"])}},

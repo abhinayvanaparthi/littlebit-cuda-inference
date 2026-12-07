@@ -133,11 +133,15 @@ def logits_fp32(h, w16, vchunk=16384):
 
 
 def main():
+    global NF4_CKPT
     ap = argparse.ArgumentParser()
-    ap.add_argument("--reuse", action="store_true", help="reuse cached hidden states in calib_cache/")
+    ap.add_argument("--checkpoint-dir", default=NF4_CKPT, help="NF4 checkpoint to score (e.g. ./qwen3-8b-nf4-stage5)")
+    ap.add_argument("--reuse", action="store_true", help="reuse cached hidden states in calib_cache/ (the NF4 cache "
+                                                         "is per checkpoint; fp16/bf16 are shared)")
     ap.add_argument("--pos-chunk", type=int, default=256)
     ap.add_argument("--log", default="logs/bench_fp16_vs_nf4.log")
     args = ap.parse_args()
+    NF4_CKPT = args.checkpoint_dir
     sys.stdout = Tee(args.log)
     torch.backends.cuda.matmul.allow_tf32 = False
     cfg = AutoConfig.from_pretrained(REPO, local_files_only=True)
@@ -149,6 +153,11 @@ def main():
     res = {"heldout_shape": list(ids.shape)}
 
     cache = {n: os.path.join(CACHE_DIR, f"heldout_hidden_{n}.pt") for n in ("fp16", "bf16", "nf4")}
+    ck = os.path.basename(os.path.normpath(NF4_CKPT))
+    if ck != "qwen3-8b-nf4-hadamard":                  # Stage 4 keeps the original file name
+        cache["nf4"] = os.path.join(CACHE_DIR, f"heldout_hidden_nf4_{ck}.pt")
+    print(f"[nf4] checkpoint {NF4_CKPT}")
+    res["checkpoint"] = NF4_CKPT
     t0 = time.perf_counter()
     if args.reuse and os.path.exists(cache["nf4"]):
         h_q, res["identical_unquantized_tensors"] = torch.load(cache["nf4"])
