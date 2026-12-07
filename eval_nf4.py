@@ -1,11 +1,19 @@
 # eval_nf4.py - Stage 4 (Hadamard + NF4) copy of eval_int2.py: same 3 questions and sampling,
-# so answers and tok/s compare directly with Stage 3.  Run:  .\run_with_msvc.bat eval_nf4.py
+# so answers and tok/s compare directly with Stage 3.
+# Run:  .\run_with_msvc.bat eval_nf4.py [--max-cache-len 2048] [--no-cuda-graph]
+import argparse
 import time
 import torch
-from run_qwen3_nf4 import load_nf4_model
+from run_qwen3_nf4 import DEFAULT_MAX_CACHE_LEN, build_decoder, load_nf4_model
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
+ap.add_argument("--no-cuda-graph", action="store_true")
+args = ap.parse_args()
 
 model, tokenizer = load_nf4_model("./qwen3-8b-nf4-hadamard")
 model.eval()
+decoder = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph)
 
 questions = [
     "Explain the difference between a CPU and a GPU in 3 short bullet points.",
@@ -15,22 +23,28 @@ questions = [
 
 stop_ids = {tokenizer.eos_token_id, 151643, 151645}
 
+
+def apply_repetition_penalty_(logits, seen, rep_penalty):
+    """In place, on the GPU, no host sync. For every id already in the context: logit / rep_penalty if the
+    logit is > 0, else logit * rep_penalty -- the same fp16 ops as the old per-token Python loop."""
+    penalized = torch.where(logits > 0, logits / rep_penalty, logits * rep_penalty)
+    logits.copy_(torch.where(seen, penalized, logits))
+
+
 def generate_reply(prompt_text, max_new_tokens=160, temperature=0.7, top_p=0.9, rep_penalty=1.15):
-    input_ids = tokenizer(prompt_text, return_tensors="pt").input_ids.to("cuda:0")
+    input_ids = tokenizer(prompt_text, return_tensors="pt").input_ids
     generated = input_ids[0].tolist()
+    if decoder.capacity:
+        max_new_tokens = min(max_new_tokens, decoder.capacity - len(generated))
     t0 = time.perf_counter()
 
     with torch.no_grad():
-        out = model(input_ids=input_ids, use_cache=True)
-        past = out.past_key_values
-        logits = out.logits[:, -1, :]
+        logits = decoder.prefill(input_ids)
+        seen = torch.zeros_like(logits, dtype=torch.bool)
+        seen[0, input_ids[0].to(seen.device)] = True
 
         for _ in range(max_new_tokens):
-            for tok_id in set(generated):
-                if logits[0, tok_id] > 0:
-                    logits[0, tok_id] /= rep_penalty
-                else:
-                    logits[0, tok_id] *= rep_penalty
+            apply_repetition_penalty_(logits, seen, rep_penalty)
 
             probs = torch.softmax(logits / temperature, dim=-1)
             sorted_probs, sorted_idx = torch.sort(probs, descending=True)
@@ -44,15 +58,15 @@ def generate_reply(prompt_text, max_new_tokens=160, temperature=0.7, top_p=0.9, 
             if tok_id in stop_ids:
                 break
             generated.append(tok_id)
+            seen[0, tok_id] = True
             print(tokenizer.decode([tok_id]), end="", flush=True)
 
-            out = model(input_ids=next_tok, past_key_values=past, use_cache=True)
-            past = out.past_key_values
-            logits = out.logits[:, -1, :]
+            logits = decoder.step(tok_id)
 
     elapsed = time.perf_counter() - t0
     new_tokens = len(generated) - input_ids.shape[1]
     return new_tokens, elapsed
+
 
 for i, q in enumerate(questions, 1):
     prompt = tokenizer.apply_chat_template(
@@ -65,4 +79,5 @@ for i, q in enumerate(questions, 1):
     n_tok, dt = generate_reply(prompt)
     print(f"\n    ({n_tok} tokens in {dt:.1f}s -> {n_tok / max(dt, 1e-6):.2f} tok/s)\n" + "-" * 70)
 
-print(f"Peak VRAM: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GB / 4.00 GB")
+print(f"Peak VRAM: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GB allocated, "
+      f"{torch.cuda.max_memory_reserved() / (1024**3):.2f} GB reserved / 4.00 GB")

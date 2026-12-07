@@ -86,9 +86,42 @@ Stage 3's `G=16` with FP16 scale **and** zero spends 2 bits of metadata per weig
 4. **Runner (`run_qwen3_nf4.py`) + `eval_nf4.py`**: CPU `embed_tokens`/`lm_head` wrappers and the Stage 3 `generate()` loop reused; `tie_word_embeddings=False` asserted. `eval_nf4.py` = `eval_int2.py` with only the loader swapped.
    - `test_nf4_smoke.py` on a 2-layer checkpoint (`./qwen3-8b-nf4-hadamard-smoke`): **ALL PASS** — runtime vs dequantized PyTorch reference 65 dB, KV-cache decode == full prefill (100% argmax), generate() loop OK. Layer 0/1 update SQNR 29.10 / 30.45 dB.
 
-### Next (Step 2)
-1. User runs the full quantization (command above), then `.\run_with_msvc.bat run_qwen3_nf4.py` (tok/s, peak VRAM) and `.\run_with_msvc.bat eval_nf4.py` vs `eval_int2.py`.
-2. If quality/VRAM hold: profile end-to-end decode (CPU `lm_head` ~1.24 GB/token read is now the dominant cost; GPU linears ≈ 24 ms/token), then CUDA Graphs for the 36 blocks.
+### Step 2 (done, user-run): full 36-layer quantization
+Peak 3.40 GB / 4.00 GB, prefill 647 ms, pure decode 10.28 tok/s (~97 ms/token), chat eval 8.3–9.2 tok/s, all 3 eval answers correct (incl. the 17-sheep riddle).
+
+---
+
+## 4b. Phase 1B — Lossless Decode Speed (2026-12-07)
+
+### Profile (`profile_nf4_decode.py`, 5 warm-up + 30 decode steps; logs/profile_nf4_decode*.{log,json})
+~102 ms/token: GPU forward 63.4 ms (61%) · CPU `lm_head` 37.4 ms (37%, 1.24 GB/token at 33.9 GB/s = 66% of DDR4-3200 peak; 12 threads and bf16 no faster) · sampling 1.4 ms · transfers/embed 0.7 ms.
+Inside the forward: **60.8 ms of Python/launch time vs 35.6 ms of GPU kernels (GPU idle 44%)**. NF4 linears = 28.6 ms GPU (144 launches); RMSNorm (21.7 ms host / 3.1 GPU), SDPA (14.7 / 2.4) and RoPE (9.0 / 1.2) were pure dispatch overhead. `eval_nf4.py`'s per-token Python repetition-penalty loop cost 4.9 ms/token and grew with context.
+
+### Step 1: CUDA graph + static KV cache (`run_qwen3_nf4.py` `NF4Decoder`)
+- Static KV cache `[1, 8, --max-cache-len, 128]` per layer; the 36 decoder layers + final norm are captured as **one CUDA graph** and replayed per token (`self.inp` / `self.pos` are the only per-token inputs). `--no-cuda-graph` = the old eager `DynamicCache` loop, unchanged.
+- **Decode attention: new `cuda_decode_attn.cu`** (`_binding.cpp`, `cuda_decode_attn_ops.py`, `test_decode_attn_kernel.py`): flash-decoding split (64-key pieces, all 4 query heads of a KV head per block) + merge, **scores / softmax / P·V all fp32** like the eager path's math SDPA; reads the live length from `self.pos`, so one graph serves every position with no masked work. 99.5–100% of its fp16 outputs are bit-equal to fp32 math SDPA (rest: 1 ulp), 18–101 µs per call.
+  - Rejected first: PyTorch's memory-efficient SDPA over masked static slots. Same argmax, but it rounds P to fp16 (2–16× larger attention error; logs/*_memeff.*).
+- **Windows torch has no flash attention**: HF's `enable_gqa` SDPA call falls back to the math kernel, which materializes T×T fp32 scores (315 MiB at T=944, 1.2 GiB at T=1968). The old eager path therefore spills to shared memory on long prompts (decode 2.4 tok/s after a 944-token prompt, +216 MiB Shared Usage). Static prefill now runs in 512-token chunks straight into the cache, attention = fp32 math SDPA in query blocks of ≤16 MiB scores (O(T) VRAM), `lm_head` on the last position only (bit-identical to slicing the full logits). Prefill logits are **bit-identical** to the eager path on all eval prompts.
+- `--max-cache-len` **default 1024**: no WDDM spill (Shared Usage flat at 76–78 MiB, dedicated 3859 MiB after a 944-token prompt). 2048 (+144 MiB KV) spilled +218 MiB during a 1968-token prompt (prefill 59 s, vs 10.9 s for 944 tokens at 1024); decode itself stayed 16.9 tok/s. Use `--max-cache-len 2048` only for short prompts with long outputs.
+
+### Step 2: `eval_nf4.py` repetition penalty
+`apply_repetition_penalty_`: `torch.where` over a device-side `seen` mask, no host syncs. Bit-identical to the old loop (fp16, 224 ids). `eval_nf4.py` also takes `--max-cache-len` / `--no-cuda-graph`.
+
+### Verification (`bench_nf4_graph.py` → logs/bench_nf4_graph.{log,json}; `check_nf4_attn_precision.py`)
+| | Eager (before) | Graph, cache 1024 |
+|---|---|---|
+| Pure decode, short ctx | 88–94 ms → 10.6–11.2 tok/s | **56.8 ms → 17.3 tok/s** |
+| Decode after a 944-token prompt | 2.4 tok/s (spilled) | **17.3 tok/s** |
+| GPU forward (36 layers + norm) | 63 ms | **24.0–24.7 ms** (any position) |
+| `run_qwen3_nf4.py` (128 tokens) | 10.44 tok/s, prefill 545 ms | **15.82 tok/s, prefill 263 ms** |
+| `eval_nf4.py` chat (incl. prefill + sampling) | 8.1–9.2 tok/s | **13.3–15.4 tok/s** |
+| Peak VRAM (eval) | 3.40 GB alloc | 3.51 GB alloc / 3.54 reserved |
+- Parity: 3 eval prompts × 300 greedy steps (EOS ignored), teacher-forced: **0 / 900 argmax mismatches** for both cache sizes; prefill logits diff 0.0; graph replay bit-identical to the same body run eagerly.
+- Logit drift vs the eager path before EOS: max 0.06–0.16, mean |diff| 0.007–0.0095. **Control: eager with fp64 attention (strictly more precise) drifts by the same amount** (max 0.09–0.135, mean 0.007–0.011): this is the fp16 rounding noise floor of the network, not a precision loss. Note the eager math SDPA equals an all-fp32 attention reference exactly.
+- All 3 eval answers correct on both paths (CPU/GPU bullets, palindrome function, **9 sheep**).
+
+### Next (Phase 1B Step 3, awaiting user go-ahead)
+CPU `lm_head` is now ~32 ms of the ~57 ms/token. Lossless options: AVX-512 FP16 GEMV / pinned D2H (~5–8 ms); near-lossless INT8 per-row (top-1 parity 99.61% on 512 held-out positions, ~−19 ms with a VNNI kernel) only with explicit approval + a larger parity/KL eval. Long-prompt prefill is ~86 tok/s (NF4 tiled kernel is CUDA-core bound): a dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
 
 ---
 
@@ -104,11 +137,13 @@ Stage 3's `G=16` with FP16 scale **and** zero spends 2 bits of metadata per weig
 - [x] Diverse non-repeating calibration set + held-out split (`calib_dataset.py`).
 - [x] Fused `Q+K+V` / `Gate+Up(+SwiGLU)` / `o_proj` / `down_proj` NF4 kernels, 144 launches/token (Phase 1 item 2).
 - [x] Stage 4 quantizer, runner, eval script, 2-layer smoke test.
-- [ ] **Full 36-layer Stage 4 quantization + end-to-end benchmark/eval (user to run).**
+- [x] Full 36-layer Stage 4 quantization + end-to-end benchmark/eval (user-run, 10.28 tok/s).
+- [x] Phase 1B profile (`profile_nf4_decode.py`) → host-bound forward + CPU `lm_head`.
+- [x] Phase 1B Step 1–2: CUDA graph + static KV cache + fp32 decode-attention kernel + O(T) chunked prefill; vectorized eval repetition penalty → **17.3 tok/s pure decode, 13.3–15.4 tok/s chat** (§4b).
 
 ### Remaining — Speed
-1. **Profile end-to-end decode** (GPU linears vs CPU `lm_head` vs attention/RMSNorm/dispatch).
-2. **CPU `lm_head` & GPU Graph Optimization**: Tune CPU multi-threading / cache-friendly layout for `lm_head` (evaluate INT8 `lm_head` only if output parity holds) + CUDA Graphs for the 36 blocks.
+1. **CPU `lm_head`** (~32 of ~57 ms/token): AVX-512 FP16 GEMV / pinned transfers; INT8 per-row only with explicit approval + parity/KL eval.
+2. **Prefill**: dequant → tensor-core GEMM for M ≥ 64 (long prompts run at ~86 tok/s).
 
 ### Remaining — Accuracy & Representation
 1. **Mixed-Precision Top ~0.5%–1% FP16 Outlier Split (SpQR / SqueezeLLM style)** — may matter less after Hadamard incoherence; measure first.
@@ -127,4 +162,5 @@ Stage 3's `G=16` with FP16 scale **and** zero spends 2 bits of metadata per weig
 - `eval_int2.py`: 3-question chat-template ability test (Stage 3).
 - Stage 4: `quantize_qwen3_nf4_hadamard.py` (full run, ~25 min; `--max-layers 2 --output-dir ./qwen3-8b-nf4-hadamard-smoke` for a smoke checkpoint), `run_qwen3_nf4.py`, `eval_nf4.py`, `cuda_nf4_hadamard_ops.py` (+ `.cu`, `_binding.cpp`), `calib_dataset.py`.
 - Stage 4 tests: `test_nf4_kernel.py` (kernel exactness + latency), `test_nf4_smoke.py` (2-layer end-to-end), `bench_layer0_formats.py --calib legacy|diverse` (format shootout).
+- Phase 1B: `run_qwen3_nf4.py [--max-cache-len 1024] [--no-cuda-graph]`, `eval_nf4.py` (same flags); `cuda_decode_attn.cu` (+ `_binding.cpp`, `cuda_decode_attn_ops.py`, builds into `build_cuda_decode_attn/`); `test_decode_attn_kernel.py` (kernel vs fp32 SDPA, graph replay, latency); `bench_nf4_graph.py [--steps 300] [--cache-lens 1024,2048]` (parity + speed + Windows VRAM counters, ~7 min); `check_nf4_attn_precision.py` (vs fp32/fp64 attention); `profile_nf4_decode.py [--skip-candidates]` (per-category decode profile).
 - `ROADMAP_INT2.md`: Condensed project roadmap.
