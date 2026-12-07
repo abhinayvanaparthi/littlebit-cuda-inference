@@ -1,8 +1,11 @@
 """
 run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=128, fused CUDA kernels).
 
-  * embed_tokens and lm_head stay in CPU RAM (CPUEmbeddingWrapper / CPUHeadWrapper from run_qwen3_int2.py),
-    tie_word_embeddings=False is verified (separate storage).
+  * embed_tokens and lm_head stay in CPU RAM, tie_word_embeddings=False is verified (separate storage).
+    lm_head is the two-stage TwoStageCPUHead (cpu_lm_head_ops.py): an INT8 scout GEMV over all rows (half the
+    bytes of FP16) picks the top --head-topk rows, which are re-scored exactly with the FP16 rows, so the
+    candidates carry the FP16 head's logits bit for bit; if the rows left with INT8 values hold more than
+    --head-guard of the softmax mass, that token uses the full FP16 head. --fp16-head = plain FP16 CPUHeadWrapper.
   * Every decoder layer runs 4 fused launches: Q+K+V, o_proj, Gate+Up(+SiLU*mul), down_proj; the 128-point
     Hadamard of each input happens inside those launches.
   * Decode runs through NF4Decoder: a static KV cache (--max-cache-len slots) and one CUDA graph, so the
@@ -12,6 +15,7 @@ run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=1
   * Loads partial checkpoints (e.g. the 2-layer smoke checkpoint) by reading num_layers_quantized.
 
 Run:  .\\run_with_msvc.bat run_qwen3_nf4.py --prompt "..." --max-new-tokens 64 [--max-cache-len 2048] [--no-cuda-graph]
+                                     [--fp16-head] [--head-topk 512] [--head-guard 0.01]
 """
 
 import argparse
@@ -28,6 +32,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEm
 
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from cpu_lm_head_ops import TwoStageCPUHead
 from cuda_decode_attn_ops import DecodeAttnWorkspace, decode_attention
 from cuda_nf4_hadamard_ops import NF4HadamardLinear, NF4Qwen3Attention, NF4Qwen3MLP, get_ext
 from run_qwen3_int2 import CPUEmbeddingWrapper, CPUHeadWrapper, sample_next_token
@@ -37,10 +42,16 @@ DEFAULT_CKPT = "./qwen3-8b-nf4-hadamard"
 # 1024: no WDDM spill (Shared Usage flat) even with a 944-token prompt. 2048 (+144 MiB KV) reached 3955 MiB
 # dedicated and spilled ~48 MiB to shared memory during a 1968-token prefill (bench_nf4_graph.py).
 DEFAULT_MAX_CACHE_LEN = 1024
+# rows of the INT8 scout re-scored with the exact FP16 lm_head rows (bench_nf4_head.py)
+DEFAULT_HEAD_TOPK = 512
+# full-FP16 fallback when the rows left with INT8 values hold more than this softmax mass (T = 1); at 0.01 the
+# eval sampler's top-p set was identical with bit-exact logits on all 4,096 held-out positions (bench_nf4_head.py)
+DEFAULT_HEAD_GUARD = 1e-2
 FUSED = {"self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj"}
 
 
-def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True):
+def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True, fp16_head=False,
+                   head_topk=DEFAULT_HEAD_TOPK, head_guard=DEFAULT_HEAD_GUARD):
     log = print if verbose else (lambda *a, **k: None)
     index = json.load(open(os.path.join(checkpoint_dir, "model.safetensors.index.json"), encoding="utf-8"))
     meta, weight_map = index["metadata"], index["weight_map"]
@@ -85,8 +96,10 @@ def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True
                     if lm_head_cuda:
                         model.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False).to(CUDA_DEVICE, torch.float16)
                         model.lm_head.weight.data.copy_(t)
-                    else:
+                    elif fp16_head:
                         model.lm_head = CPUHeadWrapper(t, dtype=torch.float16)
+                    else:
+                        model.lm_head = TwoStageCPUHead(t, topk=head_topk, guard=head_guard)
                 elif k == "model.norm.weight":
                     model.model.norm.weight.data.copy_(t)
                 elif k == "nf4_lut":
@@ -123,6 +136,12 @@ def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True
         assert e.shape == (1, 2, config.hidden_size) and e.dtype == torch.float16 and e.device.type == "cuda"
     log(f"[load] {loaded} tensors; embed_tokens / lm_head on {'CPU' if not lm_head_cuda else 'CPU / CUDA'} "
         f"(separate storage, tie_word_embeddings={getattr(config, 'tie_word_embeddings', False)})")
+    if isinstance(model.lm_head, TwoStageCPUHead):
+        hd = model.lm_head
+        log(f"[load] lm_head: two-stage (INT8 scout {hd.features['isa']}, {hd.threads} threads, top-{hd.topk} FP16 "
+            f"re-score, FP16 fallback if tail mass > {hd.guard:g}); INT8 copy built in {hd.quantize_s:.1f}s; CPU RAM {hd.ram_bytes() / 1024 ** 3:.2f} GiB")
+    elif not lm_head_cuda:
+        log("[load] lm_head: FP16 on CPU (--fp16-head)")
     log(f"[load] GPU VRAM allocated: {torch.cuda.memory_allocated() / 1024 ** 3:.2f} GiB / 4.00 GiB")
     model.eval()
     return model, tokenizer
@@ -337,6 +356,8 @@ def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization
     decoder.prefill(input_ids[:, :1])          # warm-up pass, as in Stage 3's generate()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
+    if isinstance(model.lm_head, TwoStageCPUHead):
+        model.lm_head.reset_stats()
 
     t_prefill_start = time.perf_counter()
     logits = decoder.prefill(input_ids).clone()
@@ -376,6 +397,11 @@ def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization
           f"{torch.cuda.max_memory_reserved() / 1024 ** 3:.2f} GB reserved / 4.00 GB")
     print(f"Prefill Latency:    {prefill_time * 1000.0:.1f} ms ({prefill_tps:.1f} tokens/sec)")
     print(f"Decode Throughput:  {decode_tps:.2f} tokens/sec ({num_generated} tokens in {decode_time:.2f}s)")
+    if isinstance(model.lm_head, TwoStageCPUHead):
+        st = model.lm_head.mean_stats()
+        print(f"lm_head per call:   {st['total_ms']:.2f} ms (GPU wait + D2H {st['d2h_ms']:.2f}, INT8 scout + top-K "
+              f"{st['scout_ms']:.2f}, FP16 re-score {st['rescore_ms']:.2f}) over {st['calls']} calls, "
+              f"{st['fallbacks']} full-FP16 fallbacks")
     print("=" * 80)
     return generated_tokens, decode_tps
 
@@ -392,8 +418,13 @@ if __name__ == "__main__":
     ap.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN,
                     help="static KV cache slots (prompt + generated tokens), multiple of 256")
     ap.add_argument("--no-cuda-graph", action="store_true", help="eager DynamicCache decode (pre-graph path)")
+    ap.add_argument("--fp16-head", action="store_true", help="plain FP16 CPU lm_head (no INT8 scout)")
+    ap.add_argument("--head-topk", type=int, default=DEFAULT_HEAD_TOPK, help="rows re-scored with the FP16 lm_head")
+    ap.add_argument("--head-guard", type=float, default=DEFAULT_HEAD_GUARD,
+                    help="full FP16 lm_head when the INT8-valued rows hold more softmax mass than this (1 = never)")
     args = ap.parse_args()
-    model, tok = load_nf4_model(args.checkpoint_dir, lm_head_cuda=args.lm_head_cuda)
+    model, tok = load_nf4_model(args.checkpoint_dir, lm_head_cuda=args.lm_head_cuda, fp16_head=args.fp16_head,
+                                head_topk=args.head_topk, head_guard=args.head_guard)
     dec = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph)
     generate(model, tok, dec, prompt=args.prompt, max_new_tokens=args.max_new_tokens,
              temperature=args.temperature, top_p=args.top_p, repetition_penalty=args.repetition_penalty)

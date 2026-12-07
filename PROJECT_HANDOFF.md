@@ -120,8 +120,50 @@ Inside the forward: **60.8 ms of Python/launch time vs 35.6 ms of GPU kernels (G
 - Logit drift vs the eager path before EOS: max 0.06–0.16, mean |diff| 0.007–0.0095. **Control: eager with fp64 attention (strictly more precise) drifts by the same amount** (max 0.09–0.135, mean 0.007–0.011): this is the fp16 rounding noise floor of the network, not a precision loss. Note the eager math SDPA equals an all-fp32 attention reference exactly.
 - All 3 eval answers correct on both paths (CPU/GPU bullets, palindrome function, **9 sheep**).
 
-### Next (Phase 1B Step 3, awaiting user go-ahead)
-CPU `lm_head` is now ~32 ms of the ~57 ms/token. Lossless options: AVX-512 FP16 GEMV / pinned D2H (~5–8 ms); near-lossless INT8 per-row (top-1 parity 99.61% on 512 held-out positions, ~−19 ms with a VNNI kernel) only with explicit approval + a larger parity/KL eval. Long-prompt prefill is ~86 tok/s (NF4 tiled kernel is CUDA-core bound): a dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
+### Step 3: two-stage CPU `lm_head` — INT8 scout + exact FP16 top-K re-score (`cpu_lm_head.cpp`, `cpu_lm_head_ops.py`)
+CPU = i5-11400H (6C/12T, AVX-512F/BW/VL + AVX512-VNNI, dual-channel DDR4-3200 = 51.2 GB/s peak; measured streaming
+reads ~35–37 GB/s, so the FP16 head's 35 ms was already bandwidth-bound).
+- **Stage A (scout)**: per-row symmetric INT8 copy of `lm_head` (0.58 GiB, built at load in ~1.7 s) × fp32 hidden,
+  fp32 FMA accumulate (no activation quantization: VNNI would add error and the GEMV is memory-bound anyway).
+  Runtime CPUID/XGETBV dispatch AVX-512 → AVX2+FMA → scalar (all three tested vs fp64). 6 threads (12 is slower),
+  one contiguous row stream per thread; software prefetch measured no gain. The same OpenMP region also does the
+  top-K selection (per-thread `nth_element` + merge: free, vs 1.6 ms for `torch.topk`), the fp16 copy (F16C, bit-equal
+  to `.half()`) and the softmax normalizer (SVML exp, fp64 sums). ~17 ms (36 GB/s).
+- **Stage B (judge)**: the top-K rows (default **K = 512**) are re-scored with torch FP16 `F.linear` on the original
+  FP16 rows — **bit-identical** to the FP16 head's values for those rows (0.2–0.7 ms).
+- **Guard**: tail = softmax mass (T = 1) of the rows left with INT8 values. If tail > `--head-guard` (default **0.01**),
+  that token uses the full FP16 head (bit-identical, checked). Chat decoding: 0 fallbacks in 317 eval calls / 900 greedy
+  positions; free-text prose: ~4–10 % of tokens.
+- Torch's Intel-OpenMP pool spin-waits after a parallel op and slowed the next scout by ~5 ms when the guard first used
+  full-vocab torch ops; everything vocab-sized now runs inside the extension's own OpenMP region.
+- Flags (`run_qwen3_nf4.py`, `eval_nf4.py`): `--fp16-head` (plain FP16 head, A/B), `--head-topk 512`,
+  `--head-guard 0.01` (1 = never fall back). `eval_nf4.py --seed N` seeds the sampler per question.
+
+### Step 3 verification (`test_cpu_lm_head.py`, `bench_nf4_head.py` → logs/bench_nf4_head.{log,json})
+| | FP16 head | Two-stage (K 512, guard 0.01) |
+|---|---|---|
+| Pure decode, short ctx (graph) | 60.7 ms → 16.5 tok/s | **42.0 ms → 23.8 tok/s** |
+| Decode after an 888-token prose prompt (greedy) | 16.5 tok/s | **21.3 tok/s** (13/128 fallbacks) |
+| `lm_head` per call | ~35 ms | **17.3 scout+top-K + 0.7 re-score** |
+| `run_qwen3_nf4.py` (128 tokens, sampled free text) | 15.94 tok/s | **20.92 tok/s** (13 fallbacks) |
+| `eval_nf4.py --seed 0` chat | 13.8–15.5 tok/s | **18.7–21.6 tok/s** |
+| Peak VRAM / Windows counters | 3.51 GB alloc; 3742.7 MiB dedicated, shared 78 → 78 MiB | identical (head is CPU-only) |
+| CPU RAM (eval, working set / private) | 2.61 / 8.28 GiB | 3.26 / 8.99 GiB (+0.58 INT8 + allocator) |
+- Greedy free-running, 3 eval prompts × 300 steps (EOS ignored): **0 / 900 token mismatches** (K 256 and 512).
+- Teacher-forced on those 900 positions: top-1 900/900, top-p(0.9)@T0.7 nucleus same set and **bit-exact logits
+  900/900**, 0 fallbacks.
+- Held-out (calib_dataset held-out split, 2 × prose/chat/code/math × 512 = 4,096 positions): with guard 0.01 →
+  top-1, nucleus set and nucleus logits **4096/4096**, top-p TV ≤ 2e-16, full-softmax KL(T 0.7) ≤ 3.5e-7, 177
+  fallbacks (4.3 %). Without a guard 8 high-entropy positions (nuclei up to 62k tokens) differed (TV ≤ 0.0067);
+  INT8-only (no re-score) for contrast: top-1 4067/4096, TV up to 0.107.
+- Seeded eval (`--seed 0`): sampled answers **byte-identical** to `--fp16-head`; all 3 correct (**9 sheep**).
+- Per-token split now: GPU graph ~24–25 ms · scout 17 ms · re-score 0.7 ms · embed/sampling ~1.5 ms.
+
+### Next
+CPU head is at the DRAM bandwidth floor for INT8 (17 ms). Remaining decode levers: overlap is impossible (next
+token depends on logits); a smaller scout (e.g. INT4 scout + larger K / guard) would trade more fallbacks for
+~8 ms — needs the same parity bench. Long-prompt prefill is ~86 tok/s (NF4 tiled kernel is CUDA-core bound): a
+dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
 
 ---
 
@@ -140,10 +182,10 @@ CPU `lm_head` is now ~32 ms of the ~57 ms/token. Lossless options: AVX-512 FP16 
 - [x] Full 36-layer Stage 4 quantization + end-to-end benchmark/eval (user-run, 10.28 tok/s).
 - [x] Phase 1B profile (`profile_nf4_decode.py`) → host-bound forward + CPU `lm_head`.
 - [x] Phase 1B Step 1–2: CUDA graph + static KV cache + fp32 decode-attention kernel + O(T) chunked prefill; vectorized eval repetition penalty → **17.3 tok/s pure decode, 13.3–15.4 tok/s chat** (§4b).
+- [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
 ### Remaining — Speed
-1. **CPU `lm_head`** (~32 of ~57 ms/token): AVX-512 FP16 GEMV / pinned transfers; INT8 per-row only with explicit approval + parity/KL eval.
-2. **Prefill**: dequant → tensor-core GEMM for M ≥ 64 (long prompts run at ~86 tok/s).
+1. **Prefill**: dequant → tensor-core GEMM for M ≥ 64 (long prompts run at ~86 tok/s).
 
 ### Remaining — Accuracy & Representation
 1. **Mixed-Precision Top ~0.5%–1% FP16 Outlier Split (SpQR / SqueezeLLM style)** — may matter less after Hadamard incoherence; measure first.
@@ -163,4 +205,5 @@ CPU `lm_head` is now ~32 ms of the ~57 ms/token. Lossless options: AVX-512 FP16 
 - Stage 4: `quantize_qwen3_nf4_hadamard.py` (full run, ~25 min; `--max-layers 2 --output-dir ./qwen3-8b-nf4-hadamard-smoke` for a smoke checkpoint), `run_qwen3_nf4.py`, `eval_nf4.py`, `cuda_nf4_hadamard_ops.py` (+ `.cu`, `_binding.cpp`), `calib_dataset.py`.
 - Stage 4 tests: `test_nf4_kernel.py` (kernel exactness + latency), `test_nf4_smoke.py` (2-layer end-to-end), `bench_layer0_formats.py --calib legacy|diverse` (format shootout).
 - Phase 1B: `run_qwen3_nf4.py [--max-cache-len 1024] [--no-cuda-graph]`, `eval_nf4.py` (same flags); `cuda_decode_attn.cu` (+ `_binding.cpp`, `cuda_decode_attn_ops.py`, builds into `build_cuda_decode_attn/`); `test_decode_attn_kernel.py` (kernel vs fp32 SDPA, graph replay, latency); `bench_nf4_graph.py [--steps 300] [--cache-lens 1024,2048]` (parity + speed + Windows VRAM counters, ~7 min); `check_nf4_attn_precision.py` (vs fp32/fp64 attention); `profile_nf4_decode.py [--skip-candidates]` (per-category decode profile).
+- Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
 - `ROADMAP_INT2.md`: Condensed project roadmap.

@@ -1,17 +1,22 @@
 # eval_nf4.py - Stage 4 (Hadamard + NF4) copy of eval_int2.py: same 3 questions and sampling,
 # so answers and tok/s compare directly with Stage 3.
-# Run:  .\run_with_msvc.bat eval_nf4.py [--max-cache-len 2048] [--no-cuda-graph]
+# Run:  .\run_with_msvc.bat eval_nf4.py [--max-cache-len 2048] [--no-cuda-graph] [--fp16-head] [--head-topk 512] [--seed 0]
 import argparse
 import time
 import torch
-from run_qwen3_nf4 import DEFAULT_MAX_CACHE_LEN, build_decoder, load_nf4_model
+from run_qwen3_nf4 import DEFAULT_HEAD_GUARD, DEFAULT_HEAD_TOPK, DEFAULT_MAX_CACHE_LEN, build_decoder, load_nf4_model
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
 ap.add_argument("--no-cuda-graph", action="store_true")
+ap.add_argument("--fp16-head", action="store_true")
+ap.add_argument("--head-topk", type=int, default=DEFAULT_HEAD_TOPK)
+ap.add_argument("--head-guard", type=float, default=DEFAULT_HEAD_GUARD)
+ap.add_argument("--seed", type=int, default=None, help="seed the sampler per question (seed + question index)")
 args = ap.parse_args()
 
-model, tokenizer = load_nf4_model("./qwen3-8b-nf4-hadamard")
+model, tokenizer = load_nf4_model("./qwen3-8b-nf4-hadamard", fp16_head=args.fp16_head, head_topk=args.head_topk,
+                                   head_guard=args.head_guard)
 model.eval()
 decoder = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph)
 
@@ -76,8 +81,21 @@ for i, q in enumerate(questions, 1):
         enable_thinking=False,
     )
     print(f"\n[{i}] Q: {q}\n    A: ", end="", flush=True)
+    if args.seed is not None:
+        torch.manual_seed(args.seed + i)
     n_tok, dt = generate_reply(prompt)
     print(f"\n    ({n_tok} tokens in {dt:.1f}s -> {n_tok / max(dt, 1e-6):.2f} tok/s)\n" + "-" * 70)
 
 print(f"Peak VRAM: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GB allocated, "
       f"{torch.cuda.max_memory_reserved() / (1024**3):.2f} GB reserved / 4.00 GB")
+if hasattr(model.lm_head, "mean_stats"):
+    st = model.lm_head.mean_stats()
+    print(f"lm_head per call: {st['total_ms']:.2f} ms (GPU wait + D2H {st['d2h_ms']:.2f}, INT8 scout + top-K "
+          f"{st['scout_ms']:.2f}, FP16 re-score {st['rescore_ms']:.2f}) over {st['calls']} calls, {st['fallbacks']} full-FP16 fallbacks")
+try:
+    import psutil
+    mi = psutil.Process().memory_info()
+    print(f"CPU RAM: {mi.rss / 1024 ** 3:.2f} GiB working set, {mi.private / 1024 ** 3:.2f} GiB private, "
+          f"peak working set {mi.peak_wset / 1024 ** 3:.2f} GiB")
+except ImportError:
+    pass
