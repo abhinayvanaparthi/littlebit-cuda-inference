@@ -67,7 +67,7 @@ def main():
     sys.stdout = Tee(args.log)
     model, tok = load_nf4_model("./qwen3-8b-nf4-hadamard")
     eos = {tok.eos_token_id, 151643, 151645}
-    graph = NF4Decoder(model, args.cache_len, mode="graph")
+    graph = NF4Decoder(model, args.cache_len, mode="graph", kv_dtype="fp16")
     dyn = NF4Decoder(model, mode="dynamic")
     res = {}
     for qi, q in enumerate(QUESTIONS, 1):

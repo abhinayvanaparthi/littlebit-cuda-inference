@@ -206,7 +206,7 @@ def main():
     del dyn
 
     # ---- 3b. static eager body (graph-free) for replay exactness ----
-    st = NF4Decoder(model, 1024, mode="static")
+    st = NF4Decoder(model, 1024, mode="static", kv_dtype="fp16")
     st_rep, st_kept = teacher_forced(st, prompts[0], *refs[0], keep=64)
     print(f"[3] static-eager vs eager reference (prompt 1): {st_rep}")
     res["parity_static_eager"] = st_rep
@@ -218,7 +218,7 @@ def main():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        dec = NF4Decoder(model, C, mode="graph")
+        dec = NF4Decoder(model, C, mode="graph", kv_dtype="fp16")
         r = {"capture_s": round(dec.capture_s, 1),
              "kv_mib": round(dec.kv_bytes / 1024 ** 2), "after_capture": torch_mem()}
         print(f"\n[graph C={C}] captured in {dec.capture_s:.1f}s, "

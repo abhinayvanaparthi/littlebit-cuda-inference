@@ -2,8 +2,13 @@
 cuda_decode_attn_ops.py - loader + helpers for cuda_decode_attn.cu (fp32 GQA decode attention, graph-safe).
 
   ws = DecodeAttnWorkspace(n_heads=32, max_len=1024)
-  out = decode_attention(q, k_cache, v_cache, pos, ws, scale)   # q [1,32,1,128] -> [32,128] fp16
-  decode_attention_ref(...)                                    # PyTorch math SDPA in fp32 (the eager path's numerics)
+  out = decode_attention(q, k_cache, v_cache, pos, ws, scale)          # fp16 cache, q [1,32,1,128] -> [32,128] fp16
+  out = decode_attention(q, kq, vq, pos, ws, scale, ks, vs, rot_q=True)   # int8 cache + fp16 per-(head, slot) scales
+  kv_store_q8(k, v, kq, ks, vq, vs, pos, k_center, rot_k=True)          # quantize [1,kv,n,128] into slots pos..pos+n-1
+  fwht128 / prep_keys_ref / quantize_kv_ref / dequantize_kv             # PyTorch copies of the int8 format (bit-exact)
+  decode_attention_ref(...)                                            # PyTorch math SDPA in fp32 (the eager path's numerics)
+
+Q8 key format: k' = H128 (k - k_center), per-head INT8 (exact for attention: see cuda_decode_attn.cu).
 """
 import os
 
@@ -42,8 +47,51 @@ class DecodeAttnWorkspace:
         self.part_acc = torch.empty(n_heads * s * 128, dtype=torch.float32, device=device)
 
 
-def decode_attention(q, k, v, pos, ws, scale):
-    return get_attn_ext().decode_attention(q, k, v, pos, ws.part_m, ws.part_l, ws.part_acc, float(scale))
+def decode_attention(q, k, v, pos, ws, scale, k_scale=None, v_scale=None, rot_q=False):
+    return get_attn_ext().decode_attention(q, k, v, pos, ws.part_m, ws.part_l, ws.part_acc, float(scale),
+                                           k_scale, v_scale, rot_q)
+
+
+def kv_store_q8(k, v, kq, ks, vq, vs, pos, k_center=None, rot_k=False):
+    get_attn_ext().kv_store_q8(k, v, kq, ks, vq, vs, pos, k_center, rot_k)
+
+
+INV_SQRT128 = torch.tensor(0.08838834764831845, dtype=torch.float32).item()
+
+
+def fwht128(x):
+    """Orthonormal 128-point Hadamard (Sylvester order) over the last dim of fp32 x, with the kernels' butterfly
+    order (strides 1, 2, ..., 64, one fp32 add per stage, then * fp32(1/sqrt(128))): bit-identical to fwht128_warp."""
+    sh = x.shape
+    y = x.float().reshape(-1, 128)
+    for st in (1, 2, 4, 8, 16, 32, 64):
+        y = y.view(-1, 128 // (2 * st), 2, st)
+        a, b = y[:, :, 0], y[:, :, 1]
+        y = torch.stack((a + b, a - b), dim=2)
+    return (y.reshape(-1, 128) * INV_SQRT128).reshape(sh)
+
+
+def prep_keys_ref(k, k_center=None, rot=True):
+    """k [1, kv, n, 128] fp16 -> fp32 values the kernel quantizes: H128 (k - k_center[kv])."""
+    x = k.float()
+    if k_center is not None:
+        x = x - k_center.view(1, -1, 1, 128)
+    return fwht128(x) if rot else x
+
+
+def quantize_kv_ref(x):
+    """x [..., 128] fp16 -> (int8 [..., 128], fp16 scale [...]); the kv_store_q8 kernel's format."""
+    xf = x.float()
+    s16 = (xf.abs().amax(-1) / 127.0).half()
+    s = s16.float()
+    inv = torch.where(s > 0, 1.0 / s, torch.zeros_like(s))
+    q = torch.round(xf * inv.unsqueeze(-1)).clamp_(-127, 127).to(torch.int8)
+    return q, s16
+
+
+def dequantize_kv(q, s):
+    """int8 [..., 128] + fp16 scale [...] -> fp32 [..., 128]."""
+    return q.float() * s.float().unsqueeze(-1)
 
 
 def decode_attention_ref(q, k, v, length, scale):

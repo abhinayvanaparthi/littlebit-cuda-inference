@@ -134,7 +134,7 @@ def decode_step(model, cache, token_id, context, T, sync=True):
     with timed("cpu.embed+h2d", T, sync):
         emb = model.model.embed_tokens(torch.tensor([[token_id]]))
     with timed("gpu.forward(36 blocks)", T, sync):
-        h = model.model(inputs_embeds=emb, past_key_values=cache, use_cache=True).last_hidden_state
+        h = model.model(inputs_embeds=emb, cache=cache, use_cache=True).last_hidden_state
     head = model.lm_head
     with timed("lm_head.d2h", T, sync):
         h_cpu = h.cpu().to(head.dtype)
@@ -172,7 +172,7 @@ def run_pass(model, tok, mode, sync=True):
                                       add_generation_prompt=True, enable_thinking=False), return_tensors="pt").input_ids
     cache = DynamicCache()
     with torch.no_grad():
-        out = model(inputs_embeds=model.model.embed_tokens(ids), past_key_values=cache, use_cache=True)
+        out = model(inputs_embeds=model.model.embed_tokens(ids), cache=cache, use_cache=True)
     context = ids[0].tolist()
     nxt = int(out.logits[0, -1].float().argmax())
     context.append(nxt)

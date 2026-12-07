@@ -175,7 +175,7 @@ def main():
     res["after_load"] = {**torch_mem(), **gpu_counters(), **cpu_ram()}
     print(f"[load] SIMD {two.features}\n[load] head RAM {res['head_ram_gib']}, mem {res['after_load']}")
 
-    dec = NF4Decoder(model, args.cache_len, mode="graph")
+    dec = NF4Decoder(model, args.cache_len, mode="graph", kv_dtype="fp16")
     prompts = [tok(tok.apply_chat_template([{"role": "user", "content": q}], tokenize=False,
                                            add_generation_prompt=True, enable_thinking=False),
                    return_tensors="pt").input_ids for q in QUESTIONS]
@@ -231,7 +231,7 @@ def main():
     for i in sel:
         ids = data["heldout"][i:i + 1]
         with torch.no_grad():
-            hs = model.model(inputs_embeds=model.model.embed_tokens(ids), past_key_values=DynamicCache(),
+            hs = model.model(inputs_embeds=model.model.embed_tokens(ids), cache=DynamicCache(),
                              use_cache=True).last_hidden_state[0]
         agg = compare_heads([hs[j:j + 1] for j in range(hs.shape[0])], fp16, two, ks, agg)
         name = f"two_stage_K{max(ks)}"

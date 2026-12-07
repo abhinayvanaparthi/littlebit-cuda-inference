@@ -1,9 +1,8 @@
 # Project Handoff: Little Bit — Local Quantized Qwen3-8B Engine on 4 GB VRAM
 
-> **STATUS (2026-12-06): Stage 4 Step 1 is complete and verified (see §4). NEXT ACTION: the user runs the
-> full 36-layer quantization in their own terminal (`.\run_with_msvc.bat quantize_qwen3_nf4_hadamard.py
-> *> logs\quant_nf4_full.log`, ~25 min), then `run_qwen3_nf4.py` + `eval_nf4.py` vs Stage 3. Do not launch
-> the 25-minute run from Claude; do not `git push` without asking.**
+> **STATUS (2026-12-07): Stage 4 runtime, Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU `lm_head` +
+> Q8 KV cache (default 2560 tokens) + tensor-core prefill. NEXT: Phase 2 accuracy work (§5) or Phase 3 Web UI — ask
+> the user. Do not launch the 25-minute quantization from Claude; do not `git push` without asking.**
 
 ## 1. What This Project Is About
 **Little Bit** (`D:\Personal Projects\Little Bit`, branch `feat/int2-group-scales`) is a local-first, custom-quantized LLM inference engine built to run **Qwen3-8B** (normally ~16 GB in FP16) entirely offline on a **4.0 GB VRAM NVIDIA RTX 3050 Ti** laptop GPU (Intel i5 11th Gen, 16 GB RAM, Windows/PowerShell, compiled via Visual Studio 2022 `.\run_with_msvc.bat`).
@@ -179,11 +178,111 @@ dtype) as a control; every model's final hidden state goes through the same orig
   weakest domain by PPL (+1.95 %). Top-1 next-token accuracy: FP16 66.45 % vs NF4 66.54 %.
 - These are the Phase 2 targets (outlier split, low-rank residual): reduce KL (esp. prose/code), not just PPL.
 
+## 4c. Phase 1C — Q8 KV cache + tensor-core prefill (2026-12-07)
+
+### Upgrade A: INT8 (Q8) static KV cache (`cuda_decode_attn.cu`, `run_qwen3_nf4.py`, `--kv-fp16` = A/B)
+- Format: per (layer, kv head, slot) symmetric INT8 + one fp16 scale (`scale = fp16(max|x|/127)`), 73 KiB/token vs
+  144 KiB (FP16). `kv_store_q8` kernel quantizes new tokens at the device-side position (graph-safe, 1 launch/layer
+  replacing 2 `index_copy_`); the decode-attention kernel is templated on the format (fp16 path bit-identical to the
+  previous kernel, 22/22 checks vs HEAD build) and gained register prefetch, compile-time `n_rep` and a staged merge
+  (−25 % kernel time at long context). Q8 prefill attention (math SDPA on the dequantized cache, q rotated by `fwht128`,
+  bit-identical to the kernel's butterfly): all kv heads at once while a chunk attends to ≤ 1024 slots (few
+  launches — a per-head loop had made a 16-token prompt 497 ms vs 274 ms), one kv head at a time beyond (O(e) VRAM
+  per head). A one-matmul rotation (equal in math, not in ulps) was tried and reverted: it moved the step-20 tie of
+  greedy prompt 1 as well.
+- **Plain per-head INT8 failed the bar**: held-out KL 1.1e-2, top-1 98.4 %, one chat position KL 20. Diagnosis
+  (4 passages): K alone causes it (K-only 4.9e-3; V-only 4.1e-5) — Qwen3's post-RoPE keys carry a large per-channel
+  bias (|mean| per head: median 15.6, max 175) and outlier channels, which set the single per-head scale.
+- **Fix, exact in math**: keys are stored as `k' = H128 (k − μ)`. μ = fixed per-(layer, kv head) mean of the post-RoPE
+  keys (`calibrate_kv_center.py`, 16 calibration-split passages, 8,192 tokens, ~2 min →
+  `<ckpt>/kv_key_center.safetensors`, 147 KB); subtracting any fixed vector shifts every score of a query by the same
+  constant (softmax unchanged). H128 = orthonormal Hadamard; the kernel rotates q the same way ((Hq)·(Hk) = q·k).
+  V stays plain per-head INT8. Probe KL: rotation only 2.4e-4, centering only 5.1e-4, **both 1.1e-4**, per-32 groups
+  8.9e-4. Without the μ file the loader falls back to rotation only (logged). `test_kv_q8.py`: kernel codes/scales
+  bit-exact vs the PyTorch reference (incl. centering + rotation), attention vs fp32 SDPA, exactness of the transform.
+
+| Parity, Q8 vs FP16 cache (`bench_nf4_kv.py` → logs/bench_nf4_kv_parity.{log,json}) | Result |
+|---|---|
+| Greedy 3 × 300 (EOS ignored), free-running | prompts 2, 3 **identical 300/300**; prompt 1 identical for 63 steps, splits at step 63 = the run's tightest tie (FP16 top-2 margin **0.0625**, a few fp16 ulps) |
+| Teacher-forced argmax | **1 / 900 mismatches**, KL 3.8e-5 |
+| Held-out 32 × 512 (16,352 pos) | **KL(T=1) 2.88e-4** (p99 1.4e-3, max 2.95 code), T=0.7 4.5e-4, top-1 99.69 %, PPL +0.040 % |
+| Long context 8 × 2048 (16,376 pos) | KL 9.9e-5, top-1 99.77 %, PPL −0.003 %; positions 1024–2047: KL 9.2e-5 (no growth) |
+- Final code (TC prefill on, logs/bench_nf4_kv_parity.{log,json}). With the old CUDA-core prefill the same bench gave
+  300/300 on all 3, 0/900, held-out 1.43e-4 (max 0.57): Q8 vs FP16 compares two recomputes, and TC moves both by
+  ulps. Isolated on prompt 1 (scratch diagnostic): FP16-KV old vs TC prefill identical 300/300; FP16 vs Q8 with old
+  prefill identical 300/300; only Q8 + TC flips the 0.0625 tie at step 63. `set_prefill_tc(min_m=32)` would keep
+  chat-length prompts on the old kernel (300/300 again) at the cost of the 1.7× chat prefill.
+- Noise floor for scale: recomputing prefill with any non-bit-identical but equally accurate linear gives held-out KL
+  ~6e-5 (FP16 cache) / ~3e-4 (Q8 cache) on the same split (§ Upgrade B); Q8 vs FP16 is 3.5× under the 1e-3 bar.
+
+| Speed / VRAM (`bench_nf4_kv.py --phase speed`; long = prefill len−80 tokens then decode) | KV | Long prefill | Decode short / near-full | Max dedicated | Shared |
+|---|---|---|---|---|---|
+| FP16 1024 (old default) | 144 MiB | 944 tok | 22.9 / 19.2 tok/s | 3859 MiB | 78 flat |
+| Q8 1024 | 73 MiB | 944 tok, 527 tok/s | 22.9 / 19.5 | 3743 | 78 flat |
+| Q8 2048 | 146 MiB | 1968 tok, 478 tok/s | 22.9 / 16.7 | 3813 | 78 flat |
+| **Q8 2560 (new default)** | 183 MiB | 2480 tok, 447 tok/s | 23.0 / 19.0 | 3853 | 78 flat |
+| Q8 3072 | 219 MiB | 2992 tok, 423 tok/s | 23.1 / 19.2 | 3927 | 78 flat |
+| Q8 4096 | 293 MiB | 4016 tok, **82 tok/s (spill)** | 23.1 / 16.6 | 3955 | **+12 MiB** |
+- Near-full decode is lower mainly from prose `lm_head` fallbacks (same with FP16 at 1024) plus ~3 ms of attention at 3K.
+- Default `--max-cache-len` **2560** (Q8) / 1024 (`--kv-fp16`): this GPU spilled from ~3930 MiB dedicated in other
+  runs, so 3072 (3927 MiB on a 2992-token prompt) has ~3 MiB headroom; 2560 keeps ~75 MiB. 3072 is safe whenever the
+  prompt stays below ~2.5K tokens (the risky peak is a near-full prefill). Spill fixes that got 3072 there: Q8 prefill
+  attention per kv head + q rotated per block, 8 MiB score blocks, `empty_cache()` between long chunks (fragmentation),
+  8 MiB TC weight tile. Rejected: `empty_cache()` per layer (−29 MiB but 3× slower prefill — WDDM malloc), 256-token
+  late chunks (no peak change).
+
+### Upgrade B: tensor-core prefill (`cuda_nf4_prefill.cu`, `cuda_nf4_prefill_binding.cpp`, `--no-tc-prefill` = A/B)
+- The old prefill ran every NF4 linear through the decode-style CUDA-core kernel (~86 tok/s at any length). For calls
+  with M ≥ `min_m` (17) tokens, `NF4HadamardLinear.forward` now: rotates x once (x' = H·(signs∘x), rounded to fp16,
+  `nf4_rotate_x_kernel`); unpacks the weight in **row tiles** of ≤ 4 Mi fp16 elements (8 MiB single reusable
+  scratch, W' = fp16(lut[code]·scale), `nf4_dequant_tile_kernel`); runs `cublasGemmEx` fp16 × fp16 with
+  `CUBLAS_COMPUTE_32F` and reduced-precision reduction disallowed, writing fp16 straight into Y. gate_up uses a
+  fused fp32 tile + SwiGLU epilogue. Token chunking (512) for attention is unchanged. Below 17 tokens the old kernel
+  is still used (whole-prompt crossover measured between M=16 (old 217 / TC 242 ms) and M=20 (299 / 229 ms)).
+- Precision: rel. RMS vs fp64 per linear (`test_nf4_prefill_tc.py`, layer 0 real weights): old kernel 2.07e-4,
+  TC fp16 3.5e-4 (gate_up 4.4e-4), `split3` (hi+lo fp16 pairs, ≈fp32 inputs, 3× GEMM) 2.08e-4. Not bit-identical
+  to the old path (different summation order + fp16 inputs).
+
+| Per linear (`test_nf4_prefill_tc.py`) | old M=32 → TC | old M=512 → TC | speedup @512 | extra VRAM @512 |
+|---|---|---|---|---|
+| qkv_proj | 1.34 → 0.68 ms | 19.95 → 2.27 ms | 8.8× | +27 MiB |
+| o_proj | 0.77 → 0.46 | 13.42 → 1.54 | 8.7× | +24 |
+| gate_up_proj (+SwiGLU) | 4.78 → 2.78 | 80.59 → 8.58 | 9.4× | +36 |
+| down_proj | 2.42 → 1.55 | 39.41 → 3.81 | 10.3× | +31 |
+
+| Whole prefill, Q8 cache 2176 (`bench_nf4_prefill.py --paths old,fp16` → logs/bench_nf4_prefill.{log,json}) | Old | TC | Speedup | max \|Δlogit\| | Next token | 64-step greedy cont. |
+|---|---|---|---|---|---|---|
+| text 16 tok (below min_m, same kernel) | 224.9 ms | 225.5 ms | 1.00× | 0 | = | 64/64 |
+| chat 29 / 30 / 39 tok | 391 / 392 / 492 ms | 239 / 234 / 258 ms | 1.64 / 1.67 / 1.91× | 0.19 / 0.10 / 0.24 | = = = | 20 / 64 / 64 |
+| text 32 tok | 77.4 tok/s | 136.4 tok/s | 1.76× | 0.086 | = | 64/64 |
+| text 512 tok | 84.1 tok/s | **565 tok/s** | 6.72× | 0.063 | = | 64/64 |
+| text 1536 tok | 84.3 tok/s | **521 tok/s** | 6.18× | 0.066 | = | 64/64 |
+| text 2000 tok | 83.1 tok/s | **479 tok/s** | 5.76× | 0.109 | = (margin 0.00!) | 60/64 |
+- Run-to-run spread of these timings is ~±8 % (an earlier run of the same code family: 610 / 561 / 512 tok/s).
+- Held-out 32 × 512 (16,352 pos), old vs TC, both Q8: KL(T=1) mean 5.1e-4 (p99 1.2e-3; per domain chat 6.8e-5,
+  math 9.3e-5, prose 1.1e-4, code 1.8e-3 from a few outlier positions, max 3.4), top-1 99.62 %, PPL 5.9284 → 5.9317
+  (+0.06 %; other runs of the same comparison: −0.04 %). **At the noise floor, not TC error**: same split, Q8, old vs
+  `split3` (as accurate per linear as the old kernel) gives KL 3.3e-4, max 3.7, max |Δlogit| 10.9, code KL 1.05e-3,
+  PPL −0.03 % (logs/bench_nf4_prefill_q8_split3.*); with the FP16 cache, old vs split3 6.2e-5 and old vs fp16 6.0e-5
+  (identical, logs/bench_nf4_prefill_kvfp16.*). The Q8 cache turns any ulp-level change into occasional INT8 code
+  flips that a few code positions amplify. Greedy continuation splits (chat1 step 20, margin 0.094; text2000 step 60)
+  are at near-ties. TC fp16 is the precision of a standard FP16 linear (fp16 x and W, fp32 accumulate) — the same
+  arithmetic the untouched FP16 model uses; `split3` exists as the ≈fp32-input control.
+- Memory: one 8 MiB tile scratch + fp16 x' per call; long-prompt peaks/spill measured in the Upgrade A table
+  (re-checked after the final attention change: Q8 2560 → 3855 MiB, 2480-token prefill 495 tok/s; Q8 3072 → 3927 MiB,
+  465 tok/s; shared memory flat at 78 MiB).
+- End-to-end, final code (`run_qwen3_nf4.py`, logs/run_nf4_q8tc_final.txt): 16-token prefill 289 ms (274 ms in
+  logs/run_nf4_head.txt before Phase 1C; in-process A/B shows no gap: 16 tokens Q8 225 ms vs FP16 KV 220 ms), decode
+  21.85 tok/s at 128 tokens (20.92 before), 3.55 GB peak allocated, 3,783 MiB max dedicated, shared flat at 78 MiB.
+  `eval_nf4.py --seed 0` (logs/eval_nf4_q8tc.txt): chat 19.1–21.7 tok/s, 3,791 MiB max dedicated, answers correct.
+- The `past_key_values` FutureWarning (HF 5.x) is gone: the dynamic path and profile/bench scripts pass `cache=`.
+
 ### Next
 CPU head is at the DRAM bandwidth floor for INT8 (17 ms). Remaining decode levers: overlap is impossible (next
 token depends on logits); a smaller scout (e.g. INT4 scout + larger K / guard) would trade more fallbacks for
-~8 ms — needs the same parity bench. Long-prompt prefill is ~86 tok/s (NF4 tiled kernel is CUDA-core bound): a
-dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
+~8 ms — needs the same parity bench. Long context: decode attention is latency-bound (~4.4 ms/token at 4K over 36
+layers, same for FP16 and Q8 bytes) — a longer-CHUNK / more-warps kernel could halve it. 4096 context needs ~30 MiB
+less prefill peak (or a smaller prefill chunk at 512 → measure).
 
 ---
 
@@ -203,10 +302,13 @@ dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
 - [x] Phase 1B profile (`profile_nf4_decode.py`) → host-bound forward + CPU `lm_head`.
 - [x] Phase 1B Step 1–2: CUDA graph + static KV cache + fp32 decode-attention kernel + O(T) chunked prefill; vectorized eval repetition penalty → **17.3 tok/s pure decode, 13.3–15.4 tok/s chat** (§4b).
 - [x] Stage 4 vs untouched Qwen3-8B on the held-out split: Δ PPL −0.21 %, KL 0.035, top-1 agreement 94.8 % (§4b).
+- [x] Phase 1C Upgrade A: Q8 KV cache (centered + Hadamard-rotated keys, exact transform) → 73 KiB/token, default context 1024 → **2560** with zero WDDM spill, held-out KL 1.4e-4, greedy 900/900 identical (§4c).
+- [x] Phase 1C Upgrade B: tensor-core prefill (tiled NF4 unpack into an 8 MiB scratch + cuBLAS fp16 GEMM, fp32 accumulate) → prefill **~84 → 480–610 tok/s** at 512–2000 tokens, 1.7–1.9× on chat-length prompts, next token identical on all prompts, held-out at the measured noise floor (§4c).
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
 ### Remaining — Speed
-1. **Prefill**: dequant → tensor-core GEMM for M ≥ 64 (long prompts run at ~86 tok/s).
+1. Long-context decode attention (latency-bound, ~4.4 ms/token at 4K) and 4096-token context without prefill spill (§4c Next).
+2. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
 ### Remaining — Accuracy & Representation
 1. **Mixed-Precision Top ~0.5%–1% FP16 Outlier Split (SpQR / SqueezeLLM style)** — may matter less after Hadamard incoherence; measure first.
@@ -227,5 +329,6 @@ dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
 - Stage 4 tests: `test_nf4_kernel.py` (kernel exactness + latency), `test_nf4_smoke.py` (2-layer end-to-end), `bench_layer0_formats.py --calib legacy|diverse` (format shootout).
 - Phase 1B: `run_qwen3_nf4.py [--max-cache-len 1024] [--no-cuda-graph]`, `eval_nf4.py` (same flags); `cuda_decode_attn.cu` (+ `_binding.cpp`, `cuda_decode_attn_ops.py`, builds into `build_cuda_decode_attn/`); `test_decode_attn_kernel.py` (kernel vs fp32 SDPA, graph replay, latency); `bench_nf4_graph.py [--steps 300] [--cache-lens 1024,2048]` (parity + speed + Windows VRAM counters, ~7 min); `check_nf4_attn_precision.py` (vs fp32/fp64 attention); `profile_nf4_decode.py [--skip-candidates]` (per-category decode profile).
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
+- Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
 - Quality vs the original: `bench_fp16_vs_nf4.py [--reuse]` (FP16 + BF16 layer-streamed reference vs Stage 4 on 32 × 512 held-out: PPL, KL, top-1 agreement per domain; ~5 min, hidden states cached in `calib_cache/`).
 - `ROADMAP_INT2.md`: Condensed project roadmap.

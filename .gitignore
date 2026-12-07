@@ -10,6 +10,7 @@ build_cuda_int2_group/
 build_cuda_nf4_hadamard/
 build_cuda_decode_attn/
 build_cpu_lm_head/
+build_cuda_nf4_prefill/
 build/
 bin/
 __pycache__/

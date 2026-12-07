@@ -1,13 +1,17 @@
 # eval_nf4.py - Stage 4 (Hadamard + NF4) copy of eval_int2.py: same 3 questions and sampling,
 # so answers and tok/s compare directly with Stage 3.
-# Run:  .\run_with_msvc.bat eval_nf4.py [--max-cache-len 2048] [--no-cuda-graph] [--fp16-head] [--head-topk 512] [--seed 0]
+# Run:  .\run_with_msvc.bat eval_nf4.py [--max-cache-len 2560] [--kv-fp16] [--no-tc-prefill] [--no-cuda-graph] [--fp16-head]
+#       [--head-topk 512] [--seed 0]
 import argparse
 import time
 import torch
-from run_qwen3_nf4 import DEFAULT_HEAD_GUARD, DEFAULT_HEAD_TOPK, DEFAULT_MAX_CACHE_LEN, build_decoder, load_nf4_model
+from cuda_nf4_hadamard_ops import set_prefill_tc
+from run_qwen3_nf4 import DEFAULT_HEAD_GUARD, DEFAULT_HEAD_TOPK, build_decoder, load_nf4_model
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
+ap.add_argument("--max-cache-len", type=int, default=None, help="default 2560 (Q8 KV) / 1024 (--kv-fp16)")
+ap.add_argument("--kv-fp16", action="store_true", help="FP16 static KV cache instead of INT8 (Q8)")
+ap.add_argument("--no-tc-prefill", action="store_true", help="CUDA-core NF4 prefill instead of the tensor-core path")
 ap.add_argument("--no-cuda-graph", action="store_true")
 ap.add_argument("--fp16-head", action="store_true")
 ap.add_argument("--head-topk", type=int, default=DEFAULT_HEAD_TOPK)
@@ -18,7 +22,10 @@ args = ap.parse_args()
 model, tokenizer = load_nf4_model("./qwen3-8b-nf4-hadamard", fp16_head=args.fp16_head, head_topk=args.head_topk,
                                    head_guard=args.head_guard)
 model.eval()
-decoder = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph)
+if args.no_tc_prefill:
+    set_prefill_tc(enabled=False)
+decoder = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph,
+                        kv_dtype="fp16" if args.kv_fp16 else "q8")
 
 questions = [
     "Explain the difference between a CPU and a GPU in 3 short bullet points.",

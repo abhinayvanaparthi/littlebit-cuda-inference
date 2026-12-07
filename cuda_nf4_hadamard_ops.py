@@ -7,7 +7,9 @@ Contents
   BlockRHT                  x -> blockdiag(H128) (signs * x); W' = W R^T keeps W' (R x) == W x
   pack_nf4 / unpack_nf4     int4 codes <-> int32 words (8 codes per word, code of column 8w+i in bits 4i)
   rht_ref / dequant_ref / linear_ref   exact FP32 PyTorch reference of the fused kernel
-  NF4HadamardLinear         one fused launch: mode 0 plain, mode 1 SwiGLU (gate rows then up rows)
+  NF4HadamardLinear         one fused launch: mode 0 plain, mode 1 SwiGLU (gate rows then up rows);
+                            M >= PREFILL_TC["min_m"] tokens: tensor-core path (get_prefill_ext, cuda_nf4_prefill.cu)
+  set_prefill_tc(...)       enable / disable / tune the tensor-core prefill path
   NF4Qwen3Attention         Qwen3 attention with one fused Q+K+V launch + one o_proj launch
   NF4Qwen3MLP               one fused Gate+Up+SiLU*mul launch + one down_proj launch
 Per decoder layer: 4 linear launches and 4 Hadamard transforms (fused into those launches).
@@ -38,6 +40,40 @@ NF4_LEVELS = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.394917488098144
               0.7229568362236023, 1.0]
 
 _EXT = None
+_PREFILL_EXT = None
+PREFILL_BUILD_DIR = os.path.join(CURRENT_DIR, "build_cuda_nf4_prefill")
+# Tensor-core prefill (bench_nf4_prefill.py): weight unpacked into an fp16 scratch of <= tile_elems elements
+# (4 Mi = 8 MiB: same prefill speed as 16 MiB, 24 MiB lower peak on a 3K prompt) per tile, cuBLAS fp16 GEMM with
+# fp32 accumulation; used when a call has >= min_m tokens. min_m 17: whole-prompt crossover measured between
+# M=16 (CUDA-core 217 / TC 242 ms) and M=20 (299 / 229 ms); 9-10x per linear at 512 (test_nf4_prefill_tc.py).
+# precision: "fp16" (x', W' rounded to fp16 once) or "split3" (hi + lo fp16 pairs, ~fp32 inputs, 3x GEMM FLOPs).
+PREFILL_TC = {"enabled": True, "min_m": 17, "tile_elems": 4 << 20, "precision": "fp16"}
+_PRECISION = {"fp16": 0, "split3": 1}
+
+
+def set_prefill_tc(enabled=None, min_m=None, tile_elems=None, precision=None):
+    assert precision is None or precision in _PRECISION, precision
+    for k, v in (("enabled", enabled), ("min_m", min_m), ("tile_elems", tile_elems), ("precision", precision)):
+        if v is not None:
+            PREFILL_TC[k] = v
+    return dict(PREFILL_TC)
+
+
+def get_prefill_ext():
+    global _PREFILL_EXT
+    if _PREFILL_EXT is None:
+        os.makedirs(PREFILL_BUILD_DIR, exist_ok=True)
+        _PREFILL_EXT = load(
+            name="cuda_nf4_prefill_ext",
+            sources=[os.path.join(CURRENT_DIR, "cuda_nf4_prefill_binding.cpp"),
+                     os.path.join(CURRENT_DIR, "cuda_nf4_prefill.cu")],
+            build_directory=PREFILL_BUILD_DIR,
+            extra_cuda_cflags=["-O3", "-lineinfo", "-gencode=arch=compute_86,code=sm_86"],
+            extra_cflags=["/O2"],
+            extra_ldflags=["cublas.lib"],
+            verbose=False,
+        )
+    return _PREFILL_EXT
 
 
 def get_ext():
@@ -144,6 +180,10 @@ class NF4HadamardLinear(nn.Module):
     def forward(self, x):
         if x.dtype != torch.float16:
             x = x.half()
+        if PREFILL_TC["enabled"] and x.numel() >= PREFILL_TC["min_m"] * self.in_features:
+            return get_prefill_ext().nf4_hadamard_linear_tc(x, self.qweight, self.scales, self.signs, self.lut,
+                                                            self.mode, PREFILL_TC["tile_elems"],
+                                                            _PRECISION[PREFILL_TC["precision"]])
         return get_ext().nf4_hadamard_linear(x, self.qweight, self.scales, self.signs, self.lut, self.mode)
 
     def extra_repr(self):
