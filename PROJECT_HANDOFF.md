@@ -159,6 +159,26 @@ reads ~35–37 GB/s, so the FP16 head's 35 ms was already bandwidth-bound).
 - Seeded eval (`--seed 0`): sampled answers **byte-identical** to `--fp16-head`; all 3 correct (**9 sheep**).
 - Per-token split now: GPU graph ~24–25 ms · scout 17 ms · re-score 0.7 ms · embed/sampling ~1.5 ms.
 
+### Stage 4 vs the untouched model (`bench_fp16_vs_nf4.py` → logs/bench_fp16_vs_nf4.{log,json})
+Held-out split (32 × 512: 8 each prose / chat / code / math; source rows disjoint from calibration), teacher-forced,
+16,352 next-token predictions. Reference = original `Qwen/Qwen3-8B` streamed layer by layer (stock HF
+`Qwen3DecoderLayer`, same mask / RoPE call as `Qwen3Model.forward`) in fp16, and natively in bf16 (its release
+dtype) as a control; every model's final hidden state goes through the same original `lm_head` in fp32
+(embed / lm_head / final norm of the Stage 4 checkpoint are bit-identical to the original).
+| | PPL FP16 → NF4 | Δ PPL | KL(FP16‖NF4) mean / p99 / max (T=1) | top-1 agreement |
+|---|---|---|---|---|
+| overall | 5.940 → 5.928 | −0.21 % | 0.035 / 0.60 / 6.6 | 94.76 % |
+| chat | 4.795 → 4.795 | −0.01 % | 0.020 / 0.21 / 2.3 | 94.91 % |
+| code | 3.379 → 3.444 | **+1.95 %** | 0.035 / 0.69 / 6.6 | 96.06 % |
+| math | 7.464 → 7.473 | +0.12 % | 0.014 / 0.20 / 2.0 | 97.38 % |
+| prose | 10.296 → 10.005 | −2.83 % | **0.072** / 1.17 / 5.6 | 90.68 % |
+- Control bf16 vs fp16 (same weights): KL 0.0003, top-1 agreement 99.44 %, Δ PPL −0.05 % → the fp16 reference is
+  sound and NF4's divergence is ~115× the number-format noise floor.
+- PPL alone hides the loss: prose PPL *drops* while it has the largest KL — GPTQ calibration includes wikitext-train
+  and the quantized model drifted toward that style. KL / top-1 agreement are the fidelity numbers; code is the
+  weakest domain by PPL (+1.95 %). Top-1 next-token accuracy: FP16 66.45 % vs NF4 66.54 %.
+- These are the Phase 2 targets (outlier split, low-rank residual): reduce KL (esp. prose/code), not just PPL.
+
 ### Next
 CPU head is at the DRAM bandwidth floor for INT8 (17 ms). Remaining decode levers: overlap is impossible (next
 token depends on logits); a smaller scout (e.g. INT4 scout + larger K / guard) would trade more fallbacks for
@@ -182,6 +202,7 @@ dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
 - [x] Full 36-layer Stage 4 quantization + end-to-end benchmark/eval (user-run, 10.28 tok/s).
 - [x] Phase 1B profile (`profile_nf4_decode.py`) → host-bound forward + CPU `lm_head`.
 - [x] Phase 1B Step 1–2: CUDA graph + static KV cache + fp32 decode-attention kernel + O(T) chunked prefill; vectorized eval repetition penalty → **17.3 tok/s pure decode, 13.3–15.4 tok/s chat** (§4b).
+- [x] Stage 4 vs untouched Qwen3-8B on the held-out split: Δ PPL −0.21 %, KL 0.035, top-1 agreement 94.8 % (§4b).
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
 ### Remaining — Speed
@@ -206,4 +227,5 @@ dequant→tensor-core GEMM path for M ≥ 64 is the next prefill lever.
 - Stage 4 tests: `test_nf4_kernel.py` (kernel exactness + latency), `test_nf4_smoke.py` (2-layer end-to-end), `bench_layer0_formats.py --calib legacy|diverse` (format shootout).
 - Phase 1B: `run_qwen3_nf4.py [--max-cache-len 1024] [--no-cuda-graph]`, `eval_nf4.py` (same flags); `cuda_decode_attn.cu` (+ `_binding.cpp`, `cuda_decode_attn_ops.py`, builds into `build_cuda_decode_attn/`); `test_decode_attn_kernel.py` (kernel vs fp32 SDPA, graph replay, latency); `bench_nf4_graph.py [--steps 300] [--cache-lens 1024,2048]` (parity + speed + Windows VRAM counters, ~7 min); `check_nf4_attn_precision.py` (vs fp32/fp64 attention); `profile_nf4_decode.py [--skip-candidates]` (per-category decode profile).
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
+- Quality vs the original: `bench_fp16_vs_nf4.py [--reuse]` (FP16 + BF16 layer-streamed reference vs Stage 4 on 32 × 512 held-out: PPL, KL, top-1 agreement per domain; ~5 min, hidden states cached in `calib_cache/`).
 - `ROADMAP_INT2.md`: Condensed project roadmap.
