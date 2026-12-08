@@ -7,6 +7,9 @@ import time
 import torch
 from cuda_nf4_hadamard_ops import set_prefill_tc
 from run_qwen3_nf4 import DEFAULT_HEAD_GUARD, DEFAULT_HEAD_TOPK, build_decoder, load_nf4_model
+from text_stream import TokenTextStream, console_utf8
+
+console_utf8()          # a cp1252 Windows console cannot print emoji / U+FFFD
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--checkpoint-dir", default="./qwen3-8b-nf4-hadamard")
@@ -50,6 +53,7 @@ def generate_reply(prompt_text, max_new_tokens=160, temperature=0.7, top_p=0.9, 
     if decoder.capacity:
         max_new_tokens = min(max_new_tokens, decoder.capacity - len(generated))
     t0 = time.perf_counter()
+    stream = TokenTextStream(tokenizer)          # emits whole characters only (multi-token UTF-8 sequences)
 
     with torch.no_grad():
         logits = decoder.prefill(input_ids)
@@ -72,10 +76,13 @@ def generate_reply(prompt_text, max_new_tokens=160, temperature=0.7, top_p=0.9, 
                 break
             generated.append(tok_id)
             seen[0, tok_id] = True
-            print(tokenizer.decode([tok_id]), end="", flush=True)
+            text = stream.push(tok_id)
+            if text:
+                print(text, end="", flush=True)
 
             logits = decoder.step(tok_id)
 
+    print(stream.flush(), end="", flush=True)
     elapsed = time.perf_counter() - t0
     new_tokens = len(generated) - input_ids.shape[1]
     return new_tokens, elapsed

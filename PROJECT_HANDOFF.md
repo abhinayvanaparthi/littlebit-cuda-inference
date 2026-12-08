@@ -1,10 +1,10 @@
 # Project Handoff: Little Bit — Local Quantized Qwen3-8B Engine on 4 GB VRAM
 
-> **STATUS (2026-12-08): Stage 5 (damped GPTAQ, recipe Bd, no C2) quantizer path ready and smoke-verified (§4d
-> "Stage 5 prep"); the full 36-layer run into `./qwen3-8b-nf4-stage5/` is the user's to launch (~40 min). Stage 4
-> (`./qwen3-8b-nf4-hadamard/`) stays the active checkpoint until Stage 5 passes every check. Stage 4 runtime,
-> Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU `lm_head` + Q8 KV cache (default 2560 tokens) + tensor-core
-> prefill. Do not launch quantizations from Claude; do not `git push` without asking.**
+> **STATUS (2026-12-08): Stage 5 (full-model damped GPTAQ) FAILED every gate and was deleted (§4d "Stage 5
+> result"); Stage 4 (`./qwen3-8b-nf4-hadamard`) is final and the default everywhere. Phase 3 in progress: Stage 4
+> served by `server_littlebit.py` (§4e). Stage 4 runtime, Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU
+> `lm_head` + Q8 KV cache (default 2560 tokens) + tensor-core prefill. Do not launch quantizations from Claude; do not
+> `git push` without asking.**
 
 ## 1. What This Project Is About
 **Little Bit** (`D:\Personal Projects\Little Bit`, branch `feat/int2-group-scales`) is a local-first, custom-quantized LLM inference engine built to run **Qwen3-8B** (normally ~16 GB in FP16) entirely offline on a **4.0 GB VRAM NVIDIA RTX 3050 Ti** laptop GPU (Intel i5 11th Gen, 16 GB RAM, Windows/PowerShell, compiled via Visual Studio 2022 `.\run_with_msvc.bat`).
@@ -356,6 +356,31 @@ held-out without C4; base there 0.01286). Mid-block differences under ±10 % are
   Stage 4's 0.0349 with no domain worse (code PPL not above +1.96 %), MBPP ≥ 11/20 and GSM8K ≥ 8/10 greedy,
   same VRAM (3.55 GB load, 2560 Q8 context) and decode tok/s, `eval_nf4.py` answers sane.
 
+### Stage 5 result: FAILED — do not re-run full-model GPTAQ (user-run 2026-12-08; checkpoint deleted)
+Full 36-layer Bd run (logs/quant_stage5.log), `calibrate_kv_center.py`, then the same benches as Stage 4
+(logs/bench_fp16_vs_stage5.{log,json}, logs/eval_tasks_stage5.{log,json}, logs/eval_nf4_stage5.log):
+
+| vs untouched FP16 (held-out 32 x 512) | Stage 4 | Stage 5 (Bd) |
+|---|---|---|
+| KL overall / top-1 | 0.0350 / 94.76 % | **0.0442 / 93.39 %** |
+| chat KL / top-1 | 0.0198 / 94.91 % | **0.0410 / 92.88 %** |
+| code KL / top-1 / ΔPPL | 0.0348 / 96.06 % / +1.95 % | 0.0514 / 94.84 % / +1.96 % |
+| math KL / top-1 | 0.0137 / 97.38 % | 0.0231 / 95.82 % |
+| prose KL / top-1 / ΔPPL | 0.0719 / 90.68 % / −2.83 % | 0.0615 / 90.02 % / **+4.74 %** |
+| overall ΔPPL | −0.21 % | +1.95 % |
+| MBPP greedy (FP16 11/20) | 11/20 | **9/20** |
+| GSM8K greedy / thinking (FP16 10/10) | 8/10 / 7/10 | 8/10 / 6/10 |
+
+Every gate failed except GSM8K greedy (tie). Why the shootout misled: it re-quantized 4-layer subsets with every
+other layer FP16, so it never saw 36 layers of compounding. GPTAQ's correction W(C − H)H⁻¹ chases the FP16/quantized
+input drift measured on 65 k calibration tokens; that drift (and the estimate's variance) grows with depth, and in
+mid/deep layers the correction fits calibration noise (the L11–14 shootout already showed B +22 %, Bd +2 %: a
+warning sign read as "noise"). Only prose KL improved, while its PPL flipped from −2.8 % to +4.7 %.
+**Lessons:** (1) any recipe that uses teacher-stream statistics must be validated on the full model (fake-quant all
+36 layers via `blame_nf4_layers.stream_eval`, ~20 min) before a full quantization; subset wins do not transfer.
+(2) Stage 4 (`./qwen3-8b-nf4-hadamard`, plain GPTQ) stays the production checkpoint and the default everywhere.
+(3) Early-layer-only GPTAQ (layers 0–3, where it measured −96 %) remains untested at full-model scale; low priority.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -378,6 +403,8 @@ held-out without C4; base there 0.01286). Mid-block differences under ±10 % are
 - [x] Phase 1C Upgrade B: tensor-core prefill (tiled NF4 unpack into an 8 MiB scratch + cuBLAS fp16 GEMM, fp32 accumulate) → prefill **~84 → 480–610 tok/s** at 512–2000 tokens, 1.7–1.9× on chat-length prompts, next token identical on all prompts, held-out at the measured noise floor (§4c).
 - [x] Phase 2 diagnostic (§4d): real-task scorecard (MBPP 11/20 = FP16, GSM8K 8/10 vs 10/10), KL blame, recipe shootout → Stage 5 = Bd.
 - [x] Stage 5 quantizer path (`--gptaq --gptaq-damp 0.1`), 2-layer smoke 1.74 GiB peak, bit-identical to shootout Bd.
+- [x] Stage 5 full run (user) → **failed** (KL 0.035 → 0.044, MBPP 11 → 9/20); deleted, Stage 4 locked in (§4d).
+- [x] `eval_nf4.py` UTF-8-safe streaming (`text_stream.py`: whole-character incremental decode + UTF-8 console).
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
 ### Remaining — Speed
@@ -385,8 +412,8 @@ held-out without C4; base there 0.01286). Mid-block differences under ±10 % are
 2. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
 ### Remaining — Accuracy & Representation
-0. **Stage 5 re-quantization with damped GPTAQ (Bd)** — measured −96 % KL on layers 0–3 at 0 VRAM (§4d); quantizer
-   path done + smoke bit-exact vs the shootout, full run + evals pending (user-run, §4d "Stage 5 prep").
+0. ~~Stage 5 full-model damped GPTAQ~~ — **failed** (§4d "Stage 5 result"); never re-run it on all layers. Any new
+   recipe must pass a full-model fake-quant check (`blame_nf4_layers.stream_eval`) before a real quantization.
 1. **Mixed-Precision Top ~0.5%–1% FP16 Outlier Split (SpQR / SqueezeLLM style)** — may matter less after Hadamard incoherence; measure first.
 2. **Multi-Level Low-Rank Residual (`W ≈ W_q + U @ V`) + Layer-Wise Distillation**.
 3. (Superseded: Stage 4 NF2/Lloyd-Max 4-level codebook — replaced by NF4 G128.)
