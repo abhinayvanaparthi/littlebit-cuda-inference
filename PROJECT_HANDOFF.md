@@ -2,7 +2,9 @@
 
 > **STATUS (2026-12-08): Stage 5 (full-model damped GPTAQ) FAILED every gate and was deleted (§4d "Stage 5
 > result"); Stage 4 (`./qwen3-8b-nf4-hadamard`) is final and the default everywhere. Phase 3: Stage 4 is served
-> by `server_littlebit.py` + `web/index.html` (§4e: SSE streaming, multi-turn, thinking toggle, LittleBit fallback). Stage 4 runtime, Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU
+> by `server_littlebit.py` + `web/index.html` (§4e: SSE streaming, multi-turn, thinking toggle, LittleBit fallback).
+> Official lm-eval suite FP16 vs official Q4_K_M GGUF vs Stage 4: `bench_official_suite.py` (§4f), smoke-verified;
+> the `--quick` / `--full` runs are user-run. Stage 4 runtime, Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU
 > `lm_head` + Q8 KV cache (default 2560 tokens) + tensor-core prefill. Do not launch quantizations from Claude; do not
 > `git push` without asking.**
 
@@ -417,6 +419,61 @@ the legacy LittleBit 0.55 bpw engine moved unchanged into `littlebit_legacy.py` 
 - Markdown rendering beyond code fences (lists/headers/math), per-message copy/regenerate, conversation export.
 - Optional: stop strings, presence penalty, persistent conversations (localStorage).
 
+## 4f. Official benchmark suite — FP16 vs official Q4_K_M vs Stage 4 (2026-12-08)
+`bench_official_suite.py`: EleutherAI lm-evaluation-harness 0.4.13 task configs, same prompts / few-shot samples /
+HF-tokenized ids / left-truncation to 2048 tokens / greedy decoding for all three; results per model in
+`logs/official_suite_<model>.json` (+ `.log`), written after every task, resumable; each model runs in its own child
+process; side-by-side Markdown table at the end (`--table` prints it from the JSONs).
+- **Installs**: `lm-eval==0.4.13` (+ datasets 5.2, evaluate; torch 2.10 / transformers 5.24 unchanged),
+  `llama-cpp-python==0.3.37` prebuilt CUDA wheel (`--index-url https://abetlen.github.io/llama-cpp-python/whl/cu124`,
+  py3-none-win_amd64, uses the CUDA 12.8 toolkit DLLs). `models_gguf/Qwen3-8B-Q4_K_M.gguf` (5.03 GB, gitignored).
+  GGUF tokenizer = HF tokenizer (checked), so token ids are fed to llama.cpp directly.
+- **Tasks**: wikitext (WikiText-2 test, rolling 2048-token windows), arc_challenge 25-shot (all 1,172), mmlu 5-shot
+  (`--quick` 10/subject = 570, `--full` 14,042), humaneval_instruct (164, chat template), gsm8k 5-shot (chat
+  template, few-shot as multi-turn; `--quick` 250, `--full` 1,319). Loglikelihood tasks raw; generative tasks use
+  the chat template with `enable_thinking=False`. HumanEval: HF `code_eval` refuses Windows → `WindowsCodeEval`
+  (candidate + official tests in an isolated `python -I` subprocess, official 3 s timeout); "```" added to the stop
+  strings (output-identical: the task's filter cuts at the first ```).
+- **Stage 4 LM**: tensor-core prefill + Q8 KV with longest-common-prefix reuse (`_prefill_static(all_positions=True,
+  start=k)`), exact log-softmax through the original FP16 `lm_head` streamed to the GPU in 4096-row chunks
+  (`torch.mm(..., out_dtype=float32)`: fp32 accumulation, ~70 MB); generation = CUDA graph + two-stage head, greedy.
+  Stage 4 sits ~50 MiB below the WDDM spill point: `trim_cuda_cache()` after each prefill keeps the allocator pool
+  from fragmenting past it (before the fix MMLU ran at 10 s/question with VRAM paged out; after: 0.36 s).
+- **Q4_K_M**: llama.cpp low-level batch API (per-token logits flags, `llama_memory_seq_rm` prefix reuse, logits
+  reduced per 512-row batch), its own Q6_K output head. `-ngl` auto-tune (cached in
+  `logs/official_suite_q4km_ngl.json`, `--retune-ngl`) under the scoring workload: ≥ 29 layers silently pages VRAM
+  (31 layers: 119 tok/s prefill), **27 layers = 895 tok/s prefill / 13.0 tok/s decode**, 26: 870 / 12.1, 24: 821 /
+  10.6. Its "shared GPU memory" includes llama.cpp's pinned 311 MB logits buffer (not a spill).
+- **FP16**: layer-streamed stock HF `Qwen3DecoderLayer` (fp16, sdpa). Loglikelihood requests sharing a prefix are
+  tree-packed (prefix once, branches attend to prefix + themselves via a boolean 4-D mask, positions continue after
+  the prefix; memory-efficient SDPA kernel, ~50 MiB at 3,072 tokens): MMLU smoke 168K → 68K tokens. Packed ==
+  unpacked up to the attention-kernel noise (max |Δ logprob| 0.043, identical to swapping is_causal for an explicit
+  causal mask). One preallocated [tokens, D] buffer per pass (per-pack tensors fragmented to ~32 KB/token; now
+  8 KB/token, `--fp16-pass-tokens 128000` ≈ 3.1 GB). Generation = draft-and-verify (Stage 4 drafts 48-token windows,
+  one streaming pass verifies all pending answers; first drafts reused from the Stage 4 run via
+  `logs/official_suite_drafts.json`): HumanEval smoke converged in 4 rounds, GSM8K in 5. bf16 (release dtype) vs
+  fp16 on the WikiText smoke: 14.94 vs 14.82 word PPL → the fp16 reference is sound.
+- **Smoke (`--smoke`, 5 per task / per MMLU subject), all 3 models end-to-end, zero crashes:**
+
+| smoke | Original FP16 | Official Q4_K_M | Our Stage 4 |
+|---|---|---|---|
+| WikiText-2 word PPL (5 docs) | 14.822 | 13.617 | 13.731 |
+| ARC-Challenge acc_norm (n=5) | 60.0 | 40.0 | 40.0 |
+| MMLU acc (n=285) | 78.95 | 78.25 | 79.30 |
+| HumanEval pass@1 (n=5) | 100 | 100 | 80 |
+| GSM8K strict (n=5) | 80 | 100 | 100 |
+| Size on disk | 16.38 GB | 5.03 GB | 6.07 GB |
+| Prefill / decode tok/s @ 2048 ctx | streamed | 898 / 11.3 | 491 / 21.7 |
+| Peak VRAM / process RAM | 3877 / 11132 MiB | 3953 / 7061 MiB | 3935 / 3834 MiB |
+- WikiText PPL is **not** a fidelity measure here: both quantized builds score below the original (Stage 4's GPTQ
+  calibration includes wikitext-train; cf. §4b prose PPL −2.8 %). Use MMLU / ARC / HumanEval / GSM8K.
+- Rough wall-time estimates from the smoke rates: `--quick` ≈ 2 h stage4 + 2 h q4km + 4 h fp16 (GSM8K
+  draft-and-verify dominates); `--full` ≈ 7 h + 8 h + 13 h.
+
+### Next
+- User runs `--quick` (then `--full`); fill the results table here. Paired per-question comparisons are possible
+  from the `samples` stored in each JSON (doc_id → correct / pred).
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -441,6 +498,7 @@ the legacy LittleBit 0.55 bpw engine moved unchanged into `littlebit_legacy.py` 
 - [x] Stage 5 quantizer path (`--gptaq --gptaq-damp 0.1`), 2-layer smoke 1.74 GiB peak, bit-identical to shootout Bd.
 - [x] Stage 5 full run (user) → **failed** (KL 0.035 → 0.044, MBPP 11 → 9/20); deleted, Stage 4 locked in (§4d).
 - [x] Phase 3: Stage 4 web chat server (`server_littlebit.py` + `web/index.html`), API + headless-browser tests pass (§4e).
+- [x] Official lm-eval suite harness `bench_official_suite.py` (FP16 / official Q4_K_M GGUF / Stage 4), smoke-verified on all 3 (§4f).
 - [x] `eval_nf4.py` UTF-8-safe streaming (`text_stream.py`: whole-character incremental decode + UTF-8 console).
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
@@ -477,5 +535,6 @@ the legacy LittleBit 0.55 bpw engine moved unchanged into `littlebit_legacy.py` 
   http://127.0.0.1:8000/ (UI `web/index.html`; legacy engine `littlebit_legacy.py`; streaming detokenizer
   `text_stream.py`); tests against a running server: `.venv\Scripts\python.exe test_server_api.py` (~3 min),
   `node test_web_ui.mjs` (headless Chrome/Edge via DevTools, screenshot to logs/web_ui.png, ~1 min).
+- Official suite (§4f): `bench_official_suite.py --smoke | --quick | --full [--models stage4 q4km fp16] [--tasks wikitext arc_challenge mmlu humaneval gsm8k] [--table] [--force] [--ngl N | --retune-ngl] [--fp16-pass-tokens 128000] [--window 48]` → `logs/official_suite_<model>.{json,log}`; GGUF in `models_gguf/`.
 - Quality vs the original: `bench_fp16_vs_nf4.py [--checkpoint-dir D] [--reuse] [--log L]` (FP16 + BF16 layer-streamed reference vs Stage 4 on 32 × 512 held-out: PPL, KL, top-1 agreement per domain; ~5 min, hidden states cached in `calib_cache/`).
 - `ROADMAP_INT2.md`: Condensed project roadmap.

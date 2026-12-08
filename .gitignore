@@ -48,3 +48,6 @@ LittleBit/
 
 # Run logs and benchmark JSON (already-tracked older logs stay tracked)
 logs/
+
+# Official GGUF baselines (bench_official_suite.py)
+models_gguf/
