@@ -1,8 +1,8 @@
 # Project Handoff: Little Bit — Local Quantized Qwen3-8B Engine on 4 GB VRAM
 
 > **STATUS (2026-12-08): Stage 5 (full-model damped GPTAQ) FAILED every gate and was deleted (§4d "Stage 5
-> result"); Stage 4 (`./qwen3-8b-nf4-hadamard`) is final and the default everywhere. Phase 3 in progress: Stage 4
-> served by `server_littlebit.py` (§4e). Stage 4 runtime, Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU
+> result"); Stage 4 (`./qwen3-8b-nf4-hadamard`) is final and the default everywhere. Phase 3: Stage 4 is served
+> by `server_littlebit.py` + `web/index.html` (§4e: SSE streaming, multi-turn, thinking toggle, LittleBit fallback). Stage 4 runtime, Phase 1B–1C done (§4b, §4c): CUDA graph + two-stage CPU
 > `lm_head` + Q8 KV cache (default 2560 tokens) + tensor-core prefill. Do not launch quantizations from Claude; do not
 > `git push` without asking.**
 
@@ -381,6 +381,42 @@ warning sign read as "noise"). Only prose KL improved, while its PPL flipped fro
 (2) Stage 4 (`./qwen3-8b-nf4-hadamard`, plain GPTQ) stays the production checkpoint and the default everywhere.
 (3) Early-layer-only GPTAQ (layers 0–3, where it measured −96 %) remains untested at full-model scale; low priority.
 
+## 4e. Phase 3 — Stage 4 web chat server (2026-12-08)
+`server_littlebit.py` (FastAPI + uvicorn, 127.0.0.1:8000) now serves Stage 4 by default; UI in `web/index.html`;
+the legacy LittleBit 0.55 bpw engine moved unchanged into `littlebit_legacy.py` behind the same backend interface.
+- **Backends** (`load / prefill(ids, start) / step(tok) / unload`): `Stage4Backend` = `load_nf4_model` +
+  `build_decoder(q8, 2560)` (Q8 KV, TC prefill, CUDA graph, two-stage CPU head); `LittleBitBackend` (2048 ctx, no
+  prefix reuse). UI selector → `POST /api/backend` does a full unload + load (~9 s each way; one model on the GPU;
+  Stage 4 → LittleBit → Stage 4 returns to the same VRAM ± 8 MiB). All CUDA work runs on one worker thread.
+- **Streaming**: `POST /api/chat` → SSE JSON events `meta` (prompt / reused / prefilled tokens, messages dropped,
+  effective max_new_tokens) → `prefill` (ms, tok/s) → `delta` {channel think|answer, text} → `stats` every 0.4 s
+  (tok/s, context used / 2560, allocator peak VRAM) → `done` (finish_reason stop|length|context|cancelled, answer,
+  reasoning). Text goes through `text_stream.TokenTextStream` (whole characters only). `/api/stop` and client
+  disconnect cancel at the next token; a second concurrent request gets 409. `/api/info` (nvidia-smi device VRAM:
+  under WDDM `torch.cuda.mem_get_info` reports 0 free).
+- **Multi-turn**: the browser keeps the conversation and sends it whole; the server renders the Qwen3 chat template
+  (earlier turns' `<think>` dropped by the template) and drops the oldest exchanges until prompt + max_new_tokens
+  ≤ 2560 (UI greys them out + banner); a single message that does not fit is a clean error. **Prefix KV reuse**:
+  new `NF4Decoder.prefill(ids, start=k)` (default 0 = unchanged) continues from cached slots; the server reuses the
+  longest common token prefix with the previous request (exact: greedy reply identical with and without reuse).
+  Because the template re-renders the last answer without its empty think block, a follow-up re-prefills the last
+  answer + the new message (typically 50–300 tokens, ~0.3 s).
+- **Thinking toggle**: `enable_thinking` in the template; UI presets thinking T 0.6 / top-p 0.95 / top-k 20 /
+  rep 1.0 / 1536 new tokens, non-thinking T 0.7 / top-p 0.8 / top-k 20 / rep 1.05 / 1024 (Qwen3 recommendations);
+  `<think>`/`</think>` token ids route deltas into a collapsible "Reasoning" box (open while streaming, collapsed
+  when done). Sampler: repetition penalty on prompt + reply ids, temperature, top-k, top-p, seeded generator.
+- **Measured** (`test_server_api.py`, `test_web_ui.mjs`, both ALL PASS; logs/web_ui.png): decode 21–22 tok/s
+  streamed (deltas arrive at ~22.5 tok/s), prefill 236 ms for a 29-token chat prompt and 495 tok/s at 2002 tokens
+  (= `bench_nf4_prefill.py`), a 2002 + 220-token request peaks at 3706 MiB allocator / **3875 MiB nvidia-smi**
+  (below the ~3930 MiB spill point). Load 12 s + sampler/graph warm-up (removes a ~0.3 s first-token stall from
+  lazy CUDA kernel loading). Thinking mode on 17 × 23: 935–1252 tokens of (correct, verbose) reasoning → "391".
+- Known: the first short prefill after a > 1024-token one is ~0.3 s slower (the long prefill releases cached
+  blocks to keep WDDM's dedicated count low). Legacy LittleBit answers are low quality (0.55 bpw) — fallback only.
+
+### Next
+- Markdown rendering beyond code fences (lists/headers/math), per-message copy/regenerate, conversation export.
+- Optional: stop strings, presence penalty, persistent conversations (localStorage).
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -404,6 +440,7 @@ warning sign read as "noise"). Only prose KL improved, while its PPL flipped fro
 - [x] Phase 2 diagnostic (§4d): real-task scorecard (MBPP 11/20 = FP16, GSM8K 8/10 vs 10/10), KL blame, recipe shootout → Stage 5 = Bd.
 - [x] Stage 5 quantizer path (`--gptaq --gptaq-damp 0.1`), 2-layer smoke 1.74 GiB peak, bit-identical to shootout Bd.
 - [x] Stage 5 full run (user) → **failed** (KL 0.035 → 0.044, MBPP 11 → 9/20); deleted, Stage 4 locked in (§4d).
+- [x] Phase 3: Stage 4 web chat server (`server_littlebit.py` + `web/index.html`), API + headless-browser tests pass (§4e).
 - [x] `eval_nf4.py` UTF-8-safe streaming (`text_stream.py`: whole-character incremental decode + UTF-8 console).
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
@@ -419,7 +456,9 @@ warning sign read as "noise"). Only prose KL improved, while its PPL flipped fro
 3. (Superseded: Stage 4 NF2/Lloyd-Max 4-level codebook — replaced by NF4 G128.)
 
 ### Remaining — Phase 3: Serving & Web UI
-- [ ] Add a selectable INT2 / Stage 4 backend in `server_littlebit.py` alongside the existing 0.55 bpw 1-bit model.
+- [x] Stage 4 served by `server_littlebit.py` (SSE streaming, multi-turn with prefix KV reuse + trimming, thinking
+  toggle with collapsible reasoning, live stats, LittleBit fallback selector) — §4e.
+- [ ] Richer markdown, regenerate/copy, persisted conversations (§4e Next).
 
 ---
 
@@ -434,5 +473,9 @@ warning sign read as "noise"). Only prose KL improved, while its PPL flipped fro
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
+- Phase 3 web UI: `server_littlebit.py [--backend stage4|littlebit] [--port 8000] [--max-cache-len 2560]` → open
+  http://127.0.0.1:8000/ (UI `web/index.html`; legacy engine `littlebit_legacy.py`; streaming detokenizer
+  `text_stream.py`); tests against a running server: `.venv\Scripts\python.exe test_server_api.py` (~3 min),
+  `node test_web_ui.mjs` (headless Chrome/Edge via DevTools, screenshot to logs/web_ui.png, ~1 min).
 - Quality vs the original: `bench_fp16_vs_nf4.py [--checkpoint-dir D] [--reuse] [--log L]` (FP16 + BF16 layer-streamed reference vs Stage 4 on 32 × 512 held-out: PPL, KL, top-1 agreement per domain; ~5 min, hidden states cached in `calib_cache/`).
 - `ROADMAP_INT2.md`: Condensed project roadmap.

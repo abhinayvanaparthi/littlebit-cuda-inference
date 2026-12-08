@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Little Bit · Qwen3-8B on 4 GB</title>
+<style>
+  :root {
+    --bg: #0c0e14; --card: #141824; --panel: #1c2234; --border: #28314a;
+    --accent: #6366f1; --accent-hover: #4f46e5; --accent-glow: rgba(99,102,241,.25);
+    --text: #e2e8f0; --muted: #94a3b8; --ok: #10b981; --warn: #f59e0b; --bad: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         background: var(--bg); color: var(--text); padding: 20px; }
+  .wrap { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;
+           padding: 14px 20px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+  header h1 { font-size: 18px; }
+  header .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .hdr-right { display: flex; align-items: center; gap: 10px; }
+  select { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+           padding: 7px 10px; font-size: 13px; }
+  .badge { background: var(--panel); padding: 6px 12px; border-radius: 20px; font-size: 12px; color: var(--ok);
+           border: 1px solid rgba(16,185,129,.25); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+  .badge.busy { color: var(--warn); border-color: rgba(245,158,11,.3); }
+  .badge.down { color: var(--bad); border-color: rgba(239,68,68,.3); }
+  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 860px) { .metrics { grid-template-columns: repeat(2, 1fr); } }
+  .metric { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; }
+  .metric .t { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .metric .v { font-size: 20px; font-weight: 700; font-family: var(--mono); margin-top: 3px; }
+  .metric .s { font-size: 11px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+  .bar { height: 5px; background: var(--panel); border-radius: 3px; margin-top: 6px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--ok); transition: width .2s; }
+  .grid { display: grid; grid-template-columns: 1fr 300px; gap: 16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .chat { display: flex; flex-direction: column; gap: 12px; min-height: 560px; }
+  #log { flex: 1; overflow-y: auto; max-height: 62vh; display: flex; flex-direction: column; gap: 12px; padding-right: 4px; }
+  .empty { color: var(--muted); font-size: 13px; text-align: center; margin: auto; line-height: 1.7; }
+  .msg { max-width: 92%; padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.6; }
+  .msg.user { align-self: flex-end; background: var(--accent); color: #fff; white-space: pre-wrap; }
+  .msg.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); width: 92%; }
+  .msg.trimmed { opacity: .45; }
+  .msg.trimmed::after { content: "outside the context window"; display: block; font-size: 10px; margin-top: 4px; opacity: .8; }
+  .answer { white-space: pre-wrap; word-wrap: break-word; }
+  .answer pre { background: #0b0f1a; border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin: 8px 0;
+                overflow-x: auto; white-space: pre; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; }
+  .answer code.inline { background: #0b0f1a; padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 12.5px; }
+  details.think { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; background: rgba(99,102,241,.06); }
+  details.think summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 6px 10px; user-select: none; }
+  details.think .body { white-space: pre-wrap; font-size: 12.5px; color: #a8b3c7; padding: 4px 12px 10px;
+                        max-height: 320px; overflow-y: auto; line-height: 1.55; }
+  .foot { font-size: 11px; color: var(--muted); margin-top: 6px; font-family: var(--mono); }
+  .foot .warn { color: var(--warn); }
+  .err { color: var(--bad); }
+  .cursor { display: inline-block; width: 7px; height: 15px; background: var(--accent); margin-left: 2px;
+            vertical-align: text-bottom; animation: blink .8s infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  #banner { display: none; font-size: 12px; color: var(--warn); background: rgba(245,158,11,.08);
+            border: 1px solid rgba(245,158,11,.3); border-radius: 8px; padding: 8px 12px; }
+  .composer { display: flex; gap: 10px; align-items: flex-end; }
+  textarea { width: 100%; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+             color: var(--text); font-size: 14px; line-height: 1.5; resize: vertical; outline: none; font-family: inherit; }
+  textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+  #input { height: 70px; }
+  button { padding: 10px 16px; border-radius: 8px; font-weight: 600; font-size: 13px; border: none; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  .primary { background: var(--accent); color: #fff; }
+  .primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .ghost { background: var(--panel); color: var(--muted); border: 1px solid var(--border); }
+  .ghost:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
+  .stop { background: var(--panel); color: var(--bad); border: 1px solid var(--border); }
+  .side { display: flex; flex-direction: column; gap: 14px; }
+  .side h3 { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--panel);
+            border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; cursor: pointer; }
+  .toggle .lbl { font-size: 13px; font-weight: 600; }
+  .toggle .hint { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .switch { position: relative; width: 38px; height: 21px; flex: none; }
+  .switch input { display: none; }
+  .switch span { position: absolute; inset: 0; background: var(--border); border-radius: 21px; transition: .2s; }
+  .switch span::before { content: ""; position: absolute; width: 15px; height: 15px; left: 3px; top: 3px; background: #fff;
+                         border-radius: 50%; transition: .2s; }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::before { transform: translateX(17px); }
+  .slider .row { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .slider .row b { color: var(--text); font-family: var(--mono); font-weight: 600; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  #system { height: 64px; font-size: 12.5px; }
+  .note { font-size: 11px; color: var(--muted); line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Little Bit · Qwen3-8B</h1>
+      <div class="sub" id="detail">connecting…</div>
+    </div>
+    <div class="hdr-right">
+      <select id="backend" title="Model backend (one model on the GPU at a time)"></select>
+      <div class="badge down" id="status"><div class="dot"></div><span>offline</span></div>
+    </div>
+  </header>
+
+  <div class="metrics">
+    <div class="metric"><div class="t">Prefill</div><div class="v" id="m-prefill">-- ms</div><div class="s" id="m-prefill-s">&nbsp;</div></div>
+    <div class="metric"><div class="t">Decode</div><div class="v" id="m-tps">-- tok/s</div><div class="s" id="m-tokens">&nbsp;</div></div>
+    <div class="metric"><div class="t">Context</div><div class="v" id="m-ctx">0 / --</div><div class="bar"><div id="m-ctx-bar"></div></div></div>
+    <div class="metric"><div class="t">Peak VRAM (allocator)</div><div class="v" id="m-vram">-- MiB</div><div class="s" id="m-vram-s">&nbsp;</div></div>
+  </div>
+
+  <div class="grid">
+    <div class="panel chat">
+      <div id="log"><div class="empty" id="empty">Ask anything. Conversations stay in this tab; each turn only prefills the new tokens.<br>Enter to send · Shift+Enter for a new line</div></div>
+      <div id="banner"></div>
+      <div class="composer">
+        <textarea id="input" placeholder="Message Qwen3-8B…"></textarea>
+        <div style="display:flex; flex-direction:column; gap:6px;">
+          <button class="primary" id="send">Send</button>
+          <button class="stop" id="stop" disabled>Stop</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel side">
+      <label class="toggle">
+        <div><div class="lbl">Thinking mode</div><div class="hint">Qwen3 &lt;think&gt; reasoning, sampled (never greedy)</div></div>
+        <div class="switch"><input type="checkbox" id="thinking"><span></span></div>
+      </label>
+      <h3>Sampling</h3>
+      <div class="slider"><div class="row"><span>Temperature</span><b id="v-temp"></b></div><input type="range" id="temp" min="0" max="1.5" step="0.05"></div>
+      <div class="slider"><div class="row"><span>Top-p</span><b id="v-topp"></b></div><input type="range" id="topp" min="0.05" max="1" step="0.05"></div>
+      <div class="slider"><div class="row"><span>Top-k (0 = off)</span><b id="v-topk"></b></div><input type="range" id="topk" min="0" max="100" step="1"></div>
+      <div class="slider"><div class="row"><span>Repetition penalty</span><b id="v-rep"></b></div><input type="range" id="rep" min="1" max="1.5" step="0.01"></div>
+      <div class="slider"><div class="row"><span>Max new tokens</span><b id="v-max"></b></div><input type="range" id="max" min="64" max="2048" step="64"></div>
+      <div class="note" id="preset-note"></div>
+      <h3>System prompt</h3>
+      <textarea id="system" placeholder="Optional, e.g. You are a concise assistant."></textarea>
+      <button class="ghost" id="newchat">New chat</button>
+      <div class="note">Older turns are dropped automatically (and greyed out) when prompt + max new tokens would exceed the context window.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const PRESETS = {   // Qwen3 recommended sampling
+  think:   { temp: 0.6, topp: 0.95, topk: 20, rep: 1.0,  max: 1536, note: 'Thinking preset: T 0.6 · top-p 0.95 · top-k 20 (Qwen3 recommended)' },
+  nothink: { temp: 0.7, topp: 0.8,  topk: 20, rep: 1.05, max: 1024, note: 'Non-thinking preset: T 0.7 · top-p 0.8 · top-k 20 (Qwen3 recommended)' },
+};
+const SLIDERS = { temp: 2, topp: 2, topk: 0, rep: 2, max: 0 };
+let messages = [];          // [{role, content, el}]  (conversation state lives in the browser)
+let generating = false, capacity = null, info = null, convId = 0;
+
+function setSliders(p) {
+  for (const k of Object.keys(SLIDERS)) { $(k).value = p[k]; showVal(k); }
+  $('preset-note').textContent = p.note;
+}
+function showVal(k) { $('v-' + k).textContent = Number($(k).value).toFixed(SLIDERS[k]); }
+for (const k of Object.keys(SLIDERS)) $(k).addEventListener('input', () => { showVal(k); $('preset-note').textContent = 'Custom sampling'; });
+$('thinking').addEventListener('change', () => setSliders($('thinking').checked ? PRESETS.think : PRESETS.nothink));
+setSliders(PRESETS.nothink);
+
+function setStatus(kind, text) {
+  const b = $('status'); b.className = 'badge' + (kind === 'ok' ? '' : ' ' + kind);
+  b.querySelector('span').textContent = text;
+}
+function setCtx(used, cap) {
+  if (cap) capacity = cap;
+  $('m-ctx').textContent = `${used.toLocaleString()} / ${(capacity || 0).toLocaleString()}`;
+  const f = capacity ? used / capacity : 0;
+  const bar = $('m-ctx-bar'); bar.style.width = (100 * Math.min(f, 1)) + '%';
+  bar.style.background = f > 0.9 ? 'var(--bad)' : f > 0.75 ? 'var(--warn)' : 'var(--ok)';
+}
+
+async function refreshInfo() {
+  try {
+    info = await (await fetch('/api/info')).json();
+  } catch (e) { setStatus('down', 'offline'); return; }
+  const sel = $('backend'); sel.replaceChildren();
+  for (const b of info.backends) {
+    const o = document.createElement('option'); o.value = b.name;
+    o.textContent = b.label + (b.available ? '' : ' (not downloaded)'); o.disabled = !b.available;
+    sel.appendChild(o);
+  }
+  sel.value = info.backend || 'stage4';
+  $('detail').textContent = info.detail ? `${info.label} · ${info.detail}` : (info.status || '');
+  capacity = info.capacity;
+  if (!generating) setCtx(info.cached_tokens || 0, info.capacity);
+  $('m-vram-s').textContent = info.vram_device_used_mib != null ? `GPU ${info.vram_device_used_mib} / ${info.vram_total_mib} MiB (nvidia-smi)` : '';
+  if (info.status === 'ready') setStatus(info.busy ? 'busy' : 'ok', info.busy ? 'generating' : 'ready');
+  else setStatus('busy', info.status);
+}
+
+$('backend').addEventListener('change', async (e) => {
+  const name = e.target.value;
+  if (generating || !info || name === info.backend) { e.target.value = info ? info.backend : name; return; }
+  setStatus('busy', 'loading ' + name + '…'); e.target.disabled = true; $('send').disabled = true;
+  try {
+    const r = await fetch('/api/backend', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+    if (!r.ok) alert('Could not switch: ' + ((await r.json()).detail || r.status));
+  } finally { e.target.disabled = false; $('send').disabled = false; await refreshInfo(); }
+});
+
+// ---- rendering: plain text with ``` fenced code blocks and `inline code` (DOM nodes only, never innerHTML) ----
+function renderAnswer(el, text) {
+  el.replaceChildren();
+  const parts = text.split('```');
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      const nl = part.indexOf('\n');
+      const pre = document.createElement('pre'), code = document.createElement('code');
+      code.textContent = nl >= 0 ? part.slice(nl + 1).replace(/\n$/, '') : part;
+      pre.appendChild(code); el.appendChild(pre);
+    } else {
+      part.split('`').forEach((seg, j) => {
+        if (j % 2 === 1) { const c = document.createElement('code'); c.className = 'inline'; c.textContent = seg; el.appendChild(c); }
+        else el.appendChild(document.createTextNode(seg));
+      });
+    }
+  });
+}
+function addUser(text) {
+  $('empty') && $('empty').remove();
+  const d = document.createElement('div'); d.className = 'msg user'; d.textContent = text;
+  $('log').appendChild(d); scroll(); return d;
+}
+function addAssistant() {
+  const d = document.createElement('div'); d.className = 'msg assistant';
+  const det = document.createElement('details'); det.className = 'think'; det.style.display = 'none';
+  const sum = document.createElement('summary'); sum.textContent = 'Reasoning…';
+  const body = document.createElement('div'); body.className = 'body';
+  det.append(sum, body);
+  const ans = document.createElement('div'); ans.className = 'answer';
+  const cur = document.createElement('span'); cur.className = 'cursor';
+  const foot = document.createElement('div'); foot.className = 'foot';
+  d.append(det, ans, cur, foot); $('log').appendChild(d); scroll();
+  return { root: d, det, sum, body, ans, cur, foot, think: '', answer: '', t0: performance.now(), thinkTokens: 0 };
+}
+function scroll() { const l = $('log'); l.scrollTop = l.scrollHeight; }
+
+function params() {
+  return { thinking: $('thinking').checked, temperature: +$('temp').value, top_p: +$('topp').value,
+           top_k: +$('topk').value, repetition_penalty: +$('rep').value, max_new_tokens: +$('max').value };
+}
+
+async function send() {
+  const text = $('input').value.trim();
+  if (!text || generating) return;
+  $('input').value = '';
+  messages.push({ role: 'user', content: text, el: addUser(text) });
+  const a = addAssistant(), myConv = convId;
+  const sys = $('system').value.trim();
+  const body = { messages: (sys ? [{ role: 'system', content: sys }] : []).concat(messages.map(m => ({ role: m.role, content: m.content }))), ...params() };
+  generating = true; $('send').disabled = true; $('stop').disabled = false; $('backend').disabled = true;
+  setStatus('busy', 'generating');
+  let finished = false, raf = 0;
+  const paint = () => { raf = 0; renderAnswer(a.ans, a.answer.replace(/^\n+/, '')); a.body.textContent = a.think.replace(/^\n+/, ''); scroll(); };
+  const handle = (ev) => {
+    if (ev.type === 'meta') {
+      setCtx(ev.prompt_tokens, ev.capacity);
+      $('m-prefill-s').textContent = `${ev.prefill_tokens} new · ${ev.reused_tokens} reused`;
+      const convo = messages.filter(m => m.role !== 'system');
+      convo.forEach((m, i) => m.el.classList.toggle('trimmed', i < ev.messages_dropped));
+      const b = $('banner');
+      if (ev.messages_dropped > 0) {
+        b.style.display = 'block';
+        b.textContent = `Context window: the oldest ${ev.messages_dropped} message(s) no longer fit in ${ev.capacity.toLocaleString()} tokens (prompt ${ev.prompt_tokens} + up to ${ev.max_new_tokens} new) and were left out of this turn.`;
+      } else b.style.display = 'none';
+      a.meta = ev;
+    } else if (ev.type === 'prefill') {
+      $('m-prefill').textContent = `${Math.round(ev.prefill_ms)} ms`;
+      $('m-prefill-s').textContent += ` · ${Math.round(ev.prefill_tok_s)} tok/s`;
+    } else if (ev.type === 'delta') {
+      if (ev.channel === 'think') { a.think += ev.text; if (a.det.style.display === 'none') { a.det.style.display = ''; a.det.open = true; } }
+      else { if (a.det.open && a.answer === '' && a.think) a.det.open = false; a.answer += ev.text; }
+      if (!raf) raf = requestAnimationFrame(paint);
+    } else if (ev.type === 'stats' || ev.type === 'done') {
+      if (ev.decode_tok_s) $('m-tps').textContent = `${ev.decode_tok_s.toFixed(1)} tok/s`;
+      $('m-tokens').textContent = `${ev.tokens} tokens`;
+      setCtx(ev.context_used, ev.capacity);
+      $('m-vram').textContent = `${ev.vram_peak_mib.toLocaleString()} MiB`;
+      if (ev.type === 'done') {
+        finished = true;
+        a.answer = ev.answer; a.think = ev.reasoning; paint();
+        if (a.think) { a.det.style.display = ''; a.det.open = false;
+                       a.sum.textContent = `Reasoning (${a.think.length.toLocaleString()} chars) — click to expand`; }
+        if (myConv === convId) messages.push({ role: 'assistant', content: ev.answer, el: a.root });
+        const reason = { stop: '', length: ' · hit max new tokens', context: ' · context window full', cancelled: ' · stopped' }[ev.finish_reason] || '';
+        a.foot.replaceChildren(document.createTextNode(`${ev.tokens} tokens · ${ev.decode_tok_s ? ev.decode_tok_s.toFixed(1) : '--'} tok/s · prefill ${Math.round(ev.prefill_ms)} ms · context ${ev.context_used}/${ev.capacity}`));
+        if (reason) { const w = document.createElement('span'); w.className = 'warn'; w.textContent = reason; a.foot.appendChild(w); }
+      }
+    } else if (ev.type === 'error') {
+      finished = true;
+      const e = document.createElement('div'); e.className = 'err'; e.textContent = 'Error: ' + ev.message; a.ans.appendChild(e);
+      if (myConv === convId) messages.pop().el.classList.add('trimmed');   // the failed turn is not part of the conversation
+    }
+  };
+  try {
+    const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) { handle({ type: 'error', message: (await r.json().catch(() => ({}))).detail || ('HTTP ' + r.status) }); }
+    else {
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          for (const line of chunk.split('\n')) if (line.startsWith('data: ')) handle(JSON.parse(line.slice(6)));
+        }
+      }
+      if (!finished) handle({ type: 'error', message: 'stream ended unexpectedly' });
+    }
+  } catch (err) {
+    if (!finished) handle({ type: 'error', message: err.message });
+  } finally {
+    a.cur.remove(); generating = false;
+    $('send').disabled = false; $('stop').disabled = true; $('backend').disabled = false;
+    refreshInfo(); $('input').focus();
+  }
+}
+
+$('send').addEventListener('click', send);
+$('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+$('stop').addEventListener('click', () => fetch('/api/stop', { method: 'POST' }));   // server ends the stream with done
+$('newchat').addEventListener('click', async () => {
+  if (generating) await fetch('/api/stop', { method: 'POST' });
+  convId++; messages = []; $('log').replaceChildren(); $('banner').style.display = 'none';
+  const e = document.createElement('div'); e.className = 'empty'; e.id = 'empty'; e.textContent = 'New conversation.'; $('log').appendChild(e);
+  $('m-prefill').textContent = '-- ms'; $('m-prefill-s').textContent = ' '; $('m-tps').textContent = '-- tok/s'; $('m-tokens').textContent = ' ';
+  setCtx(0);
+});
+refreshInfo();
+setInterval(() => { if (!generating) refreshInfo(); }, 5000);
+</script>
+</body>
+</html>

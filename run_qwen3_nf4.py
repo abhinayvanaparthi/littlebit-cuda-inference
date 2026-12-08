@@ -321,13 +321,14 @@ class NF4Decoder:
                 del kd, vd
         return o
 
-    def _prefill_static(self, ids, all_positions=False):
+    def _prefill_static(self, ids, all_positions=False, start=0):
         """Returns lm_head logits of the last position, or (all_positions=True) the final-norm hidden states of
-        every position [1, T, hidden] (for held-out evaluation; no lm_head)."""
+        every position [1, T, hidden] (for held-out evaluation; no lm_head). start > 0: slots 0..start-1 already
+        hold the KV of ids[:, :start] (prefix reuse); only positions start..T-1 are computed."""
         m = self.model.model
         t_total = ids.shape[1]
         outs = []
-        for s in range(0, t_total, self.PREFILL_CHUNK):
+        for s in range(start, t_total, self.PREFILL_CHUNK):
             e = min(t_total, s + self.PREFILL_CHUNK)
             n = e - s
             h = self._embed(ids[:, s:e])
@@ -380,11 +381,15 @@ class NF4Decoder:
         return hs
 
     @torch.no_grad()
-    def prefill(self, input_ids, last_only=False):
+    def prefill(self, input_ids, last_only=False, start=0):
         """input_ids [1, T] (CPU or CUDA). Returns last-position logits [1, vocab] (fp16, cuda).
-        Dynamic mode: last_only=True runs lm_head on the last position only (logits_to_keep=1)."""
+        Dynamic mode: last_only=True runs lm_head on the last position only (logits_to_keep=1).
+        Static modes, start > 0 (multi-turn prefix reuse): the caller guarantees cache slots 0..start-1 hold the KV
+        of input_ids[:, :start] (KV at a position depends only on the tokens up to it); 0 <= start < T."""
         ids = input_ids.cpu()
         t = ids.shape[1]
+        if start:
+            assert self.mode != "dynamic" and 0 < start < t, (self.mode, start, t)
         if self.mode == "dynamic":
             self.cache = DynamicCache()
             out = self.model(inputs_embeds=self._embed(ids), cache=self.cache, use_cache=True,
@@ -393,7 +398,7 @@ class NF4Decoder:
         else:
             if t >= self.max_cache_len:
                 raise ValueError(f"prompt of {t} tokens does not fit --max-cache-len {self.max_cache_len}")
-            logits = self._prefill_static(ids)
+            logits = self._prefill_static(ids, start=start)
         self.seq_len = t
         return logits
 
