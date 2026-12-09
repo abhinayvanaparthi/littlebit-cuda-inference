@@ -474,6 +474,51 @@ process; side-by-side Markdown table at the end (`--table` prints it from the JS
 - User runs `--quick` (then `--full`); fill the results table here. Paired per-question comparisons are possible
   from the `samples` stored in each JSON (doc_id → correct / pred).
 
+## 4g. Sub-8-bit KV cache shootout (TurboQuant / PolarQuant style) — NEGATIVE, closed (2026-12-10)
+Goal was 4,096–4,608 tokens on GPU via a rotated non-uniform 4-bit KV cache with near-zero accuracy loss.
+Gates vs the Q8 cache: held-out KL < 3e-3 (overall and per domain), top-1 ≥ 98.5 %, needle-in-a-haystack 10/10 at
+~3,800 tokens, MBPP ≥ 11/20, GSM8K ≥ 8/10. **Decision (user): no 4/5/6-bit KV kernel is built; Q8 stays untouched.**
+- **Harness** (`shootout_kv_q4.py`, Python only, no runtime change): `SimKVDecoder` copies
+  `NF4Decoder._prefill_static` / `_attend_q8` and passes every layer's K / V through a codec. Simulated Q8 vs the
+  real decoder: KL 8e-8, identical needle and task scores → the numbers measure the formats, not the harness.
+  Results: `logs/shootout_kv_q4.json` (32 × 512 held-out + 4 × 4096 long + needle + tasks) and
+  `logs/shootout_kv_q4_blame.json` (8 passages, held-out only: recipe screen + per-layer blame).
+- **Budget**: Q8 at 2,560 = 182.8 MiB. Q8 = 73.1 KiB/token; FP16 = 144.
+
+| Config | n | KiB/tok | Max ctx in 183 MiB | KL vs Q8 | Top-1 % | Needle (single/multi) | MBPP / GSM8K |
+|---|---|---|---|---|---|---|---|
+| Q8 (current) | 32 | 73.1 | 2,560 | — | — | 10/10, 10/10 | 11/20, 8/10 |
+| FP16 cache | 32 | 144 | 1,280 | 2.1e-4 | 99.69 | — | — |
+| A: all 4-bit (Lloyd-Max, ls, rs) | 32 | 37.1 | 4,992 | 2.0e-2 | 95.85 | 10/10, 10/10 | 9/20, 9/10 |
+| B: Q8 layers 0,1,34,35 + 4-bit | 32 | 41.1 | 4,544 | 1.6e-2 | 96.21 | 10/10, 10/10 | 11/20, 8/10 |
+| C: B with group-32 NF4 | 32 | 44.1 | 4,224 | 1.2e-2 | 96.67 | 10/10, 10/10 | 9/20, 9/10 |
+| D: K8 V4 | 32 | 55.1 | 3,392 | 5.1e-3 | 97.87 | 10/10, 10/10 | 11/20, 9/10 |
+| all 4-bit + calibrated transform | 8 | 37.1 | 4,992 | 1.3e-2 | 96.60 | — | — |
+| K8 V4 + transform | 8 | 55.1 | 3,392 | 3.5e-3 | 98.29 | — | — |
+| K5 V5 + transform | 8 | 46.1 | 4,032 | 3.7e-3 | 98.36 | — | — |
+| **K6 V5 + transform** (only pass) | 8 | 50.6 | 3,648 | 2.1e-3 | 98.87 | not run | not run |
+| K6 V6 + transform | 8 | 55.1 | 3,392 | 1.7e-3 | 99.22 | — | — |
+
+- **Why 4-bit fails**:
+  - It is the codebook's information limit, not the recipe. After the randomized Hadamard every layer's K and V
+    measure 20.3–21.0 dB SQNR, exactly the 16-level Lloyd-Max bound (Q8 ≈ 42–44 dB). NF4 vs Lloyd-Max,
+    group-32 scales, least-squares rescale and value centering all move KL ≤ 1.5×. Reaching 3e-3 from 2e-2 needs
+    ~8 dB more, which is beyond even the 4-bit rate-distortion bound.
+  - Keys cause ~80 %: K4 V8 = 2.3e-2, K8 V4 = 5.3e-3 (Qwen3's large query norms amplify q·δk).
+  - Error is spread over all layers: one-layer-at-a-time blame sums to 0.036 (L0 7e-3, L10 3e-3, the rest
+    3e-4–1.7e-3), so keeping a few layers at Q8 cannot reach the gate.
+  - The query/o_proj-aware transform (`qa`) helps ~1.7×, not enough at 4 bits.
+  - Needle-in-a-haystack does not discriminate (all configs 10/10); A and C dropped MBPP to 9/20.
+- **Why K6 V5 was rejected anyway**: passed KL / top-1 only on the 8-passage screen. Its 128 × 128 transform
+  matrices cost ~18 MiB, leaving a net gain of only ~750 tokens over Q8 at 2,560, for 5/6-bit packing plus a
+  per-head matrix multiply in the decode kernel. Not worth it under the zero-degradation rule.
+- Note: the simulator stores 5/6-bit codes one per byte, so those configs used about as much VRAM as Q8 and the
+  4,096-token passes spilled (~615 MiB shared). Don't re-run them without packing.
+
+### Next
+- Longer context, if wanted, must come from the Q8 path itself (prefill peak at 512-token chunks, §4c Next), not
+  from fewer KV bits.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -499,11 +544,12 @@ process; side-by-side Markdown table at the end (`--table` prints it from the JS
 - [x] Stage 5 full run (user) → **failed** (KL 0.035 → 0.044, MBPP 11 → 9/20); deleted, Stage 4 locked in (§4d).
 - [x] Phase 3: Stage 4 web chat server (`server_littlebit.py` + `web/index.html`), API + headless-browser tests pass (§4e).
 - [x] Official lm-eval suite harness `bench_official_suite.py` (FP16 / official Q4_K_M GGUF / Stage 4), smoke-verified on all 3 (§4f).
+- [x] Sub-8-bit KV shootout `shootout_kv_q4.py` → **negative**: 4-bit KV KL 1.2e-2–2.0e-2 vs Q8 (gate 3e-3); Q8 kept, no 4/5/6-bit KV kernel (§4g).
 - [x] `eval_nf4.py` UTF-8-safe streaming (`text_stream.py`: whole-character incremental decode + UTF-8 console).
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
 ### Remaining — Speed
-1. Long-context decode attention (latency-bound, ~4.4 ms/token at 4K) and 4096-token context without prefill spill (§4c Next).
+1. Long-context decode attention (latency-bound, ~4.4 ms/token at 4K) and 4096-token context without prefill spill (§4c Next). Not via a 4/5/6-bit KV cache: closed negative (§4g).
 2. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
 ### Remaining — Accuracy & Representation
@@ -536,5 +582,6 @@ process; side-by-side Markdown table at the end (`--table` prints it from the JS
   `text_stream.py`); tests against a running server: `.venv\Scripts\python.exe test_server_api.py` (~3 min),
   `node test_web_ui.mjs` (headless Chrome/Edge via DevTools, screenshot to logs/web_ui.png, ~1 min).
 - Official suite (§4f): `bench_official_suite.py --smoke | --quick | --full [--models stage4 q4km fp16] [--tasks wikitext arc_challenge mmlu humaneval gsm8k] [--table] [--force] [--ngl N | --retune-ngl] [--fp16-pass-tokens 128000] [--window 48]` → `logs/official_suite_<model>.{json,log}`; GGUF in `models_gguf/`.
+- Sub-8-bit KV shootout (§4g, closed): `shootout_kv_q4.py --configs q8 q8sim all/lm128lsrs kv/<K>/<V> ... --stages heldout long niah tasks [--report]` → `logs/shootout_kv_q4<tag>.{json,log}`; calibration in `logs/kvq4_v_center.pt`, `logs/kvq4_stats.pt`.
 - Quality vs the original: `bench_fp16_vs_nf4.py [--checkpoint-dir D] [--reuse] [--log L]` (FP16 + BF16 layer-streamed reference vs Stage 4 on 32 × 512 held-out: PPL, KL, top-1 agreement per domain; ~5 min, hidden states cached in `calib_cache/`).
 - `ROADMAP_INT2.md`: Condensed project roadmap.
