@@ -583,14 +583,98 @@ path (default 2560). Weights untouched; output bit-identical to `none`.
 ### Findings
 - The CPU INT8 scout saturates DRAM, so DMA during the head is slow; only layers 0–1 are fetched there.
 - In-graph copies add ~11–13 % of their own duration to GPU time (parallel unrelated copies don't), which is the
-  pinned-vs-none gap at 4K (~19.5 vs 21 tok/s clean).
+  pinned-vs-none gap at 4K (~19.5 vs 21 tok/s clean). At 4K the copy stream moves ~30 layers × 8.5 MB ≈ 260 MB per
+  token (≈ 23 ms at 11.2 GB/s), ~0.76 ms per layer against ~0.83 ms of compute: a 1-layer-ahead, 2-slot pipeline has
+  almost no slack, so any jitter stalls the compute.
 - Borrowing the allocator's reserved-but-free cache (78–128 MiB, fragmented ≤ 20 MiB) for more resident layers:
   rejected (fragile).
-- At ≥ 8K, decode is bound by the attention itself (20.8 ms for 36 layers at 16K, `test_kv_q8.py`), not by PCIe.
+- **Correction (2026-12-10): long-context decode at 8K–16K is PCIe-bound, not attention-bound.** Every token streams
+  the filled prefix of every non-resident layer: 8K ≈ 35 layers × 17 MB ≈ 0.6 GB/token ≈ **53 ms** of the 79.5 ms
+  step; 15,360 tokens = 36 × 15,360 × 2,080 B ≈ 1.15 GB/token ≈ **103 ms** of the 136 ms step (at 11.2 GB/s). The
+  20.8 ms Q8 attention kernel (36 layers at 16K, `test_kv_q8.py`) runs hidden underneath those copies. (An earlier
+  version of this note said the opposite.)
 
 ### Next
-- Long-context decode attention (latency-bound, see above) and prefill attention, O(T²) → 153 tok/s at 15K.
-- Close the 4K gap: more resident layers if VRAM frees up elsewhere.
+- Long-context decode: fewer PCIe bytes per token (multi-token verification amortizes one fetch over several tokens;
+  more resident layers), not a faster attention kernel. Prefill attention is O(T²) → 153 tok/s at 15K.
+- Close the 4K gap: more resident layers / deeper slot rotation if VRAM frees up elsewhere.
+
+## 4i. Milestone 1 — certified exact CPU `lm_head` v2 + frequency-ordered scout (2026-12-10)
+Goal: remove the head's full-FP16 fallbacks (14/64 at 4K prose = the 15.88 tok/s step), make greedy / top-k sampling
+*provably* identical to the FP16 head, and prepare the head for overlap with the next GPU step. Weights and the GPU
+decode path are untouched.
+
+### Design (`cpu_lm_head.cpp`, `cpu_lm_head_ops.py`)
+- **Per-row bound.** At quantization, `beta_i = ||e_i||·(1+1e-3) + 1e-3·s_i + γ·(s_i·||q_i|| + ||w_i||)·(1+1e-3)`
+  (e = W − s·q, γ = D·2⁻²⁴/(1 − D·2⁻²⁴) covers fp32 accumulation). Then |z_i − a_i| ≤ beta_i·||h|| with
+  `hn = ||h||_fp64·(1+1e-6)`. The scout writes `key_i = a_i + beta_i·hn` and picks the re-scored rows by **key**, not by
+  approx. Empirical max |z − a| / bound = **0.0865** (4,096 positions × all 151,936 rows; must stay < 1).
+- **Certification.** UB = the largest key among rows *not* re-scored. The callers declare their sampler with
+  `head.set_sampling(temperature, top_k, top_p, repetition_penalty, seen)`. A repetition penalty only lowers logits,
+  so UB stays valid.
+  - greedy (k = 1): certified if t₁ > UB + |UB|·2⁻¹⁰ + 1e-5, where t₁ is the best exact logit after the penalty.
+  - top-k (0 < k < V): the same test with t_k = the k-th exact value. Temperature and top-p only act inside the set, so
+    the sampled distribution is exact.
+  - `top_k = 0` (mass mode, `eval_nf4` / `run_qwen3_nf4`): not certifiable. It keeps the tail-mass guard (`--head-guard
+    0.01`), now evaluated at the sampler's actual temperature (in-kernel `exp((a − max)/T)`). Without `set_sampling`
+    the default is the old mass guard at T = 1.
+- **Escalation ladder.** If not certified: 512 → 4,096 → 16,384 rows (`select_topk` on the keys; already re-scored
+  rows are skipped), then the full 151,936-row FP16 head. The exact rows are `F.linear` on `index_select`, so they are
+  bit-identical to the FP16 head.
+- **Tie order (found by Gate 1).** fp16 logits tie often, and `torch.topk`'s order among ties depends on the whole
+  vector, so the same set could sample differently. Top-p cutoffs inside a tie changed membership too (prose seq 0,
+  pos 392: tokens 892 / 476, both 16.5). Fix: `cpu_lm_head_ops.topk_canonical` (value descending, then token id
+  ascending), used by the server sampler and the bench. Other sorts of probabilities are `stable=True`. This changes
+  the server's tie-breaking only.
+- **Frequency-ordered scout** (`calibrate_head_order.py` → `<ckpt>/lm_head_order.safetensors`, ~21.9M calibration-side
+  tokens): scout row r holds token `perm[r]`. `out16` is scattered back through `perm` in the kernel, and `inv_perm`
+  maps back, so returned logits / ids are unchanged. Held-out coverage of the first N rows: 84.3 % (4K), 89.8 % (8K),
+  94.1 % (16K), 98.1 % (32K). Scout cost unchanged (17.5 → 17.6 ms; key + scatter ≈ +0.1–0.2 ms).
+- **Split hook** (prep, off by default): `head.early_rows = N` scores rows [0, N) (`int8_rows`), calls
+  `head.on_guess(token)` with their argmax, then finishes rows [N, V) (`int8_gemv(row_start=N)`). The output is
+  identical with and without the hook (`test_cpu_lm_head.py [cert]`).
+
+### Gates
+1. **Bit-exact on 4,096 held-out positions** (`bench_head_cert.py`, CPU only, 8 sequences × 512 →
+   logs/bench_head_cert.{log,json}):
+
+   | sampler | identical | levels (512 / 4096 / 16384 / full) | ms/call |
+   |---|---|---|---|
+   | greedy | 4096/4096 | 4096 / 0 / 0 / 0 | 18.8 |
+   | greedy, rep 1.05 | 4096/4096 | 4096 / 0 / 0 / 0 | 18.8 |
+   | T 0.6, top-k 20, top-p 0.95, rep 1.05 | 4096/4096 | 4096 / 0 / 0 / 0 | 18.8 |
+   | T 0.7, top-k 20, top-p 0.8, rep 1.05 | 4096/4096 | 4096 / 0 / 0 / 0 | 19.0 |
+   | mass T 0.7, top-p 0.9, rep 1.15 (guard 0.01) | nucleus set + logits 4096/4096, max TV 2.2e-8 | 4081 / 6 / 4 / 5 | — |
+
+   The old T = 1 guard took 177 full-FP16 fallbacks on the same positions. Bound soundness 0.0865.
+2. **Early-guess hit rates** (argmax of the first N scout rows equals the emitted token, same positions):
+
+   | N | greedy | seeded T 0.6 | seeded T 0.7 |
+   |---|---|---|---|
+   | 4K | 86.4 % | 74.5 % | 75.2 % |
+   | 8K | 90.0 % | 77.7 % | 78.2 % |
+   | 16K | 94.1 % | 81.0 % | 81.7 % |
+   | 32K | 97.7 % | 84.2 % | 84.8 % |
+
+3. **Speed** (`bench_kv_offload.py --phase speed --offloads pinned`, same session; `--head-sampler legacy` = the mass
+   guard at T = 1 with the new ladder → logs/bench_kv_offload_speed_head_{cert,legacy}.*):
+
+   | prompt | before (§4h) | legacy + ladder | certified greedy | full-FP16 fallbacks |
+   |---|---|---|---|---|
+   | 512 | 22.23 tok/s | 22.34 | 22.27 | 0 |
+   | 2,048 | 20.05 | 21.00 | 20.82 | 0 |
+   | 4,096 | 15.88 (14/64 fallbacks) | 18.54 | **18.68** | 0 (was 14/64) |
+
+   Peak dedicated 3,759–3,761 MiB, 0 spill. **The ≥ 19.0 tok/s 4K target is missed by ~0.3 tok/s (53.5 ms vs 52.6 ms
+   per token).** The head is at its DRAM floor (18.3 ms per call, 17.6 ms of it the scout). The rest of the 4K step is
+   the GPU graph + in-graph KV copies, which this milestone was not allowed to touch. Closing it is #2 (overlap).
+4. `test_cpu_lm_head.py` ALL PASS; `test_server_api.py` ALL PASS; `node test_web_ui.mjs` ALL PASS (20.2 tok/s chat).
+
+### Next
+- **#2: overlap the head with the GPU.** Use the split hook with N ≈ 8K–16K: launch the next graph step on the guessed
+  token (90–94 % greedy hit rate) while the CPU finishes the remaining rows and certifies, and discard it on a miss.
+  The head's ~18 ms then mostly hides under the ~25–35 ms GPU step. For sampling (75–85 % hit rates), guess the
+  sampled token from the first N rows with the same seed and an adaptive guard.
 
 ---
 
@@ -621,10 +705,12 @@ path (default 2560). Weights untouched; output bit-identical to `none`.
 - [x] `eval_nf4.py` UTF-8-safe streaming (`text_stream.py`: whole-character incremental decode + UTF-8 console).
 - [x] Pinned-RAM Q8 KV offload + 1-layer-ahead prefetch (§4h): context 2560 → **16,384** by default (≤ 32768), bit-identical to the all-GPU cache, ~120 MiB less VRAM (3,767 MiB peak), 0 spill, NIAH 5/5 at 14.9K, decode 22.2 / 20.1 tok/s at 512 / 2K.
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
+- [x] Milestone 1 (§4i): certified exact CPU head (per-row bound, escalation 512 → 4096 → 16384 → full) + frequency-ordered scout + split hook. Greedy / top-k bit-identical on 4,096 held-out positions, 4K fallbacks 14/64 → 0, 4K decode 15.88 → **18.68 tok/s** (target 19.0 missed by 0.3; the rest is GPU-side). §4h PCIe-bound correction.
 
 ### Remaining — Speed
-1. Long-context decode + prefill attention (latency-bound: 20.8 ms/token of attention at 16K; prefill 153 tok/s at 15K) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
-2. Optional INT4 scout for the CPU `lm_head` (§4b Next).
+1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies) and prefill attention (O(T²), 153 tok/s at 15K) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
+2. **Next (Wave 1 #2): overlap the certified head with the next GPU step** via the split hook (§4i Next).
+3. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
 ### Remaining — Accuracy & Representation
 0. ~~Stage 5 full-model damped GPTAQ~~ — **failed** (§4d "Stage 5 result"); never re-run it on all layers. Any new
@@ -649,6 +735,7 @@ path (default 2560). Weights untouched; output bit-identical to `none`.
 - Stage 4 tests: `test_nf4_kernel.py` (kernel exactness + latency), `test_nf4_smoke.py` (2-layer end-to-end), `bench_layer0_formats.py --calib legacy|diverse` (format shootout).
 - Phase 1B: `run_qwen3_nf4.py [--max-cache-len 1024] [--no-cuda-graph]`, `eval_nf4.py` (same flags); `cuda_decode_attn.cu` (+ `_binding.cpp`, `cuda_decode_attn_ops.py`, builds into `build_cuda_decode_attn/`); `test_decode_attn_kernel.py` (kernel vs fp32 SDPA, graph replay, latency); `bench_nf4_graph.py [--steps 300] [--cache-lens 1024,2048]` (parity + speed + Windows VRAM counters, ~7 min); `check_nf4_attn_precision.py` (vs fp32/fp64 attention); `profile_nf4_decode.py [--skip-candidates]` (per-category decode profile).
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
+- Certified head (§4i): `calibrate_head_order.py [--packed-only]` (writes `<ckpt>/lm_head_order.safetensors`, loaded by `load_head_order`); `bench_head_cert.py [--all]` (CPU only, 4,096 cached held-out positions, exactness per sampler + escalation + guess hit rates → logs/bench_head_cert.{log,json}); `bench_kv_offload.py --phase speed --head-sampler greedy|legacy --tag T`; API `head.set_sampling(...)`, `head.early_rows` / `head.on_guess`, `cpu_lm_head_ops.topk_canonical`.
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
 - KV offload (§4h): `--kv-offload pinned|none` + `--max-ctx N` (alias `--max-cache-len`) on `run_qwen3_nf4.py`, `eval_nf4.py`, `server_littlebit.py` (`add_kv_args` / `kv_kwargs`); `cuda_kv_offload.cpp` + `cuda_kv_offload_ops.py` (pinned alloc, async memcpy, graph memcpy-node resize; builds into `build_cuda_kv_offload/`); `bench_pcie_overlap.py` (Step 1, ~10 s); `bench_kv_offload.py --phase ref|parity|speed|niah [--lens ...]` (ref must run first on the pre-change code; speed ~25 min, niah ~10 min); `test_kv_q8.py` (record layout, host mirror, pointer-table kernels).

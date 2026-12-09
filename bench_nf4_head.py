@@ -145,7 +145,7 @@ def compare_heads(hiddens, fp16_head, two, ks, stats=None):
             two.topk = k
             new = two(x).view(-1)
             stats[f"two_stage_K{k}"].add(ref, new, two.last_tail)
-        stats["int8_only"].add(ref, two.approx.to(torch.float16).to(ref.device))
+        stats["int8_only"].add(ref, two.approx_tokens().to(torch.float16).to(ref.device))
     two.guard = guard
     return stats
 

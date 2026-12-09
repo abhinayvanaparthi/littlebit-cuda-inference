@@ -4,6 +4,8 @@ test_cpu_lm_head.py - cpu_lm_head.cpp INT8 scout kernel + TwoStageCPUHead on the
   * CPUID / OS SIMD support and the ISA the kernel dispatches to
   * every supported ISA (avx512 / avx2 / scalar) vs an fp64 reference of the dequantized INT8 GEMV
   * Stage B: the K re-scored logits are bit-identical to the FP16 head (torch F.linear) on the same rows
+  * certified bound |z_i - a_i| <= beta_i ||h|| on every row; token-frequency scout order gives identical logits;
+    the split hook (early_rows) gives identical logits and the argmax of the first N rows; greedy / top-20 exact
   * latency: FP16 head, scout per ISA and thread count, topk, re-score, full two-stage forward
 Run:  .\\run_with_msvc.bat test_cpu_lm_head.py
 """
@@ -15,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from cpu_lm_head_ops import TwoStageCPUHead, get_head_ext
+from cpu_lm_head_ops import TwoStageCPUHead, get_head_ext, load_head_order
 
 CKPT = "./qwen3-8b-nf4-hadamard"
 
@@ -76,7 +78,7 @@ def main():
             full = F.linear(h16, W)[0]
             got = head(h16.view(1, 1, d)).view(-1)
             idx = head.idx.clone()
-            ok &= set(idx.tolist()) == set(torch.topk(head.approx, k).indices.tolist())   # fused selection
+            ok &= set(idx.tolist()) == set(torch.topk(head.key, k).indices.tolist())   # fused selection (by bound)
             same = torch.equal(got[idx], full[idx])
             top1 = int(full.float().argmax()) in set(idx.tolist())
             ok &= same and top1 and int(got.float().argmax()) == int(full.float().argmax())
@@ -96,6 +98,46 @@ def main():
             print(f"  K={k}: re-scored rows bit-identical={same}, exact top-1 in K={top1}, argmax equal="
                   f"{int(got.float().argmax()) == int(full.float().argmax())}, scout |err| on the rest: "
                   f"max {terr.max().item():.3f} mean {terr.mean().item():.4f}")
+
+    # ---- certified bound, token-frequency order, split hook, sampler-aware certification ----
+    order = load_head_order(CKPT)
+    print(f"\n[cert] scout order file: {'found' if order is not None else 'MISSING (identity order)'}")
+    oh = TwoStageCPUHead(W, topk=512, order=order) if order is not None else head
+    for i, h16 in enumerate(hs):
+        x = h16.view(1, 1, d)
+        full = F.linear(h16, W)[0]
+        head.set_sampling()
+        oh.set_sampling()
+        a = head(x).view(-1).clone()
+        hn = h16.float().double().norm().item()
+        # soundness of the bound on every row: |z_i - a_i| <= beta_i ||h||
+        ratio = ((full.float() - head.approx).abs() / (head.beta * hn)).max().item()
+        b = oh(x).view(-1).clone()
+        same_order = torch.equal(a, b)
+        ok &= ratio < 1.0 and same_order
+        # split hook: identical output, guess = argmax of the first N scout rows
+        n_early = 8192
+        oh.early_rows, got = n_early, []
+        oh.on_guess = got.append
+        c = oh(x).view(-1).clone()
+        oh.early_rows, oh.on_guess = 0, None
+        ref_guess = int(oh.perm[int(torch.argmax(oh.approx[:n_early]))])
+        split_ok = torch.equal(b, c) and got == [ref_guess]
+        # certification modes: greedy and top-20 active sets equal the FP16 head's
+        for spec in ({"temperature": 0}, {"temperature": 0.7, "top_k": 20, "top_p": 0.8}):
+            oh.set_sampling(**spec)
+            g = oh(x).view(-1)
+            if spec["temperature"] == 0:
+                mode_ok = int(g.float().argmax()) == int(full.float().argmax())
+            else:
+                rv, ri = torch.topk(full.float(), 20)
+                gv, gi = torch.topk(g.float(), 20)
+                mode_ok = torch.equal(rv, gv) and set(ri.tolist()) == set(gi.tolist())
+            split_ok &= mode_ok and oh.last_level == 0
+        oh.set_sampling()
+        ok &= split_ok
+        print(f"  h{i}: max |z - a| / bound {ratio:.4f} (< 1); frequency order == token order {same_order}; split hook "
+              f"identical + guess {split_ok}")
 
     # ---- latency ----
     h16 = hs[1]

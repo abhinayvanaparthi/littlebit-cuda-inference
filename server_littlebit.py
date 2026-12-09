@@ -1,7 +1,7 @@
 """
 server_littlebit.py - Little Bit web chat server (Phase 3). Default backend: Stage 4 Qwen3-8B
 (./qwen3-8b-nf4-hadamard: randomized Hadamard + NF4 G128, Q8 KV cache in pinned host RAM with 16,384 tokens of
-context (--kv-offload none: all on the GPU, 2,560), tensor-core prefill, CUDA-graph decode, two-stage CPU lm_head). Fallback: the legacy LittleBit 0.55 bpw model
+context (--kv-offload none: all on the GPU, 2,560), tensor-core prefill, CUDA-graph decode, certified two-stage CPU lm_head: greedy / top-k sampling bit-identical to the FP16 head). Fallback: the legacy LittleBit 0.55 bpw model
 (littlebit_legacy.py), switchable from the UI (full unload + load, one model on the GPU at a time).
 
 Endpoints
@@ -55,6 +55,7 @@ if _DIR not in sys.path:
     sys.path.insert(0, _DIR)
 
 from text_stream import TokenTextStream, console_utf8  # noqa: E402
+from cpu_lm_head_ops import topk_canonical  # noqa: E402
 
 UI_FILE = os.path.join(_DIR, "web", "index.html")
 MIB = 1024 ** 2
@@ -84,13 +85,25 @@ class Stage4Backend:
         self.decoder.prefill(torch.arange(1000, 1040).view(1, -1))       # warm-up: tensor-core prefill path
         where = (f"pinned RAM {self.decoder.host_bytes / MIB:,.0f} MiB" if self.decoder.offload else "on the GPU")
         self.detail = (f"Q8 KV cache {self.capacity} ({where}) · tensor-core prefill · CUDA-graph decode · "
-                       f"two-stage CPU lm_head")
+                       f"certified CPU lm_head")
 
     def prefill(self, ids, start=0):
         return self.decoder.prefill(torch.tensor([ids]), start=start)
 
     def step(self, token_id):
         return self.decoder.step(token_id)
+
+    @property
+    def vocab_size(self):
+        return self.model.lm_head.weight.shape[0]
+
+    def set_sampling(self, p, seen):
+        """Tell the certified CPU lm_head how its logits are sampled (sample() below): greedy / top-k are certified
+        bit-identical to the FP16 head; seen = CPU bool [V] of the repetition-penalty tokens (updated in place)."""
+        head = self.model.lm_head
+        if hasattr(head, "set_sampling"):
+            head.set_sampling(temperature=p.temperature, top_k=p.top_k, top_p=p.top_p,
+                              repetition_penalty=p.repetition_penalty, seen=seen)
 
     def unload(self):
         self.decoder.free()
@@ -136,10 +149,11 @@ def sample(logits, seen, p, gen):
         x = torch.where(seen, torch.where(x > 0, x / p.repetition_penalty, x * p.repetition_penalty), x)
     if p.temperature <= 0:
         return int(x.argmax(dim=-1))
+    # ties (frequent among fp16 logits) in a fixed order: value desc, then lowest token id
     if 0 < p.top_k < x.shape[-1]:
-        vals, idx = torch.topk(x, p.top_k, dim=-1)
+        vals, idx = topk_canonical(x, p.top_k)
     else:
-        vals, idx = torch.sort(x, dim=-1, descending=True)
+        vals, idx = torch.sort(x, dim=-1, descending=True, stable=True)
     probs = torch.softmax(vals / p.temperature, dim=-1)
     if p.top_p < 1.0:
         probs = probs.masked_fill(probs.cumsum(-1) - probs > p.top_p, 0.0)
@@ -262,6 +276,11 @@ class Engine:
         emit({"type": "meta", "prompt_tokens": len(ids), "reused_tokens": start, "prefill_tokens": len(ids) - start,
               "messages_dropped": dropped, "max_new_tokens": max_new, "capacity": cap, "thinking": req.thinking})
         torch.cuda.reset_peak_memory_stats()
+        seen_cpu = None                                  # the head's copy of `seen` (certification under the penalty)
+        if hasattr(b, "set_sampling"):
+            seen_cpu = torch.zeros(b.vocab_size, dtype=torch.bool)
+            seen_cpu[torch.tensor(ids)] = True
+            b.set_sampling(req, seen_cpu)
         t0 = time.perf_counter()
         self.cached = []                                 # invalid until the prefill completes
         logits = b.prefill(ids, start)
@@ -304,6 +323,8 @@ class Engine:
                 break
             n += 1
             seen[0, tok_id] = True
+            if seen_cpu is not None:
+                seen_cpu[tok_id] = True
             if tok_id in (self.think_open, self.think_close):
                 out(stream.flush())
                 channel, stream = ("think" if tok_id == self.think_open else "answer"), TokenTextStream(b.tokenizer)

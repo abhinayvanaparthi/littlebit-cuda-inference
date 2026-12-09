@@ -3,9 +3,10 @@ run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=1
 
   * embed_tokens and lm_head stay in CPU RAM, tie_word_embeddings=False is verified (separate storage).
     lm_head is the two-stage TwoStageCPUHead (cpu_lm_head_ops.py): an INT8 scout GEMV over all rows (half the
-    bytes of FP16) picks the top --head-topk rows, which are re-scored exactly with the FP16 rows, so the
-    candidates carry the FP16 head's logits bit for bit; if the rows left with INT8 values hold more than
-    --head-guard of the softmax mass, that token uses the full FP16 head. --fp16-head = plain FP16 CPUHeadWrapper.
+    bytes of FP16, rows in token-frequency order from <ckpt>/lm_head_order.safetensors) picks the top --head-topk
+    rows by a certified upper bound, which are re-scored exactly with the FP16 rows. Greedy and top-k sampling are
+    certified bit-identical to the FP16 head (escalating 512 -> 4096 -> 16384 rows, then the full FP16 head);
+    top_k = 0 sampling keeps a mass guard (--head-guard at the sampling temperature). --fp16-head = plain FP16 head.
   * Every decoder layer runs 4 fused launches: Q+K+V, o_proj, Gate+Up(+SiLU*mul), down_proj; the 128-point
     Hadamard of each input happens inside those launches.
   * Decode runs through NF4Decoder: a static KV cache (--max-ctx slots) and one CUDA graph, so the
@@ -35,7 +36,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEm
 
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from cpu_lm_head_ops import TwoStageCPUHead
+from cpu_lm_head_ops import HEAD_ORDER_FILE, TwoStageCPUHead, load_head_order
 from cuda_decode_attn_ops import (DecodeAttnWorkspace, decode_attention, decode_attention_q8, decode_attention_q8_ptr,
                                   dequantize_kv, fwht128, kv_store_q8, kv_store_q8_ptr, new_q8_cache, q8_rec_bytes,
                                   q8_views)
@@ -69,8 +70,9 @@ DEFAULT_KV_DTYPE = "q8"
 KV_CENTER_FILE = "kv_key_center.safetensors"
 # rows of the INT8 scout re-scored with the exact FP16 lm_head rows (bench_nf4_head.py)
 DEFAULT_HEAD_TOPK = 512
-# full-FP16 fallback when the rows left with INT8 values hold more than this softmax mass (T = 1); at 0.01 the
-# eval sampler's top-p set was identical with bit-exact logits on all 4,096 held-out positions (bench_nf4_head.py)
+# top_k = 0 sampling only (full-vocabulary softmax): escalate / full FP16 while the rows left with INT8 values hold
+# more than this softmax mass at the sampling temperature (default spec: T = 1, the former guard). Greedy and top-k
+# sampling are certified exact instead (cpu_lm_head_ops.py, bench_head_cert.py).
 DEFAULT_HEAD_GUARD = 1e-2
 FUSED = {"self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj"}
 
@@ -124,7 +126,8 @@ def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True
                     elif fp16_head:
                         model.lm_head = CPUHeadWrapper(t, dtype=torch.float16)
                     else:
-                        model.lm_head = TwoStageCPUHead(t, topk=head_topk, guard=head_guard)
+                        model.lm_head = TwoStageCPUHead(t, topk=head_topk, guard=head_guard,
+                                                        order=load_head_order(checkpoint_dir))
                 elif k == "model.norm.weight":
                     model.model.norm.weight.data.copy_(t)
                 elif k == "nf4_lut":
@@ -163,8 +166,10 @@ def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True
         f"(separate storage, tie_word_embeddings={getattr(config, 'tie_word_embeddings', False)})")
     if isinstance(model.lm_head, TwoStageCPUHead):
         hd = model.lm_head
-        log(f"[load] lm_head: two-stage (INT8 scout {hd.features['isa']}, {hd.threads} threads, top-{hd.topk} FP16 "
-            f"re-score, FP16 fallback if tail mass > {hd.guard:g}); INT8 copy built in {hd.quantize_s:.1f}s; CPU RAM {hd.ram_bytes() / 1024 ** 3:.2f} GiB")
+        log(f"[load] lm_head: two-stage (INT8 scout {hd.features['isa']}, {hd.threads} threads, rows in "
+            f"{'token-frequency' if hd.ordered else 'token-id (no ' + HEAD_ORDER_FILE + ')'} order; certified FP16 "
+            f"re-score {' -> '.join(map(str, hd.levels))} rows, then the full FP16 head; top_k = 0 sampling: mass guard "
+            f"{hd.guard:g}); INT8 copy built in {hd.quantize_s:.1f}s; CPU RAM {hd.ram_bytes() / 1024 ** 3:.2f} GiB")
     elif not lm_head_cuda:
         log("[load] lm_head: FP16 on CPU (--fp16-head)")
     # Q8 KV cache key centers (optional: without them the Q8 keys are only Hadamard-rotated)
@@ -688,6 +693,9 @@ def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization
     torch.cuda.reset_peak_memory_stats()
     if isinstance(model.lm_head, TwoStageCPUHead):
         model.lm_head.reset_stats()
+        # sample_next_token: full-vocabulary softmax (no top-k) -> the head's mass guard at this temperature
+        model.lm_head.set_sampling(temperature=temperature, top_k=0, top_p=top_p,
+                                   repetition_penalty=repetition_penalty)
 
     t_prefill_start = time.perf_counter()
     logits = decoder.prefill(input_ids).clone()
@@ -731,7 +739,7 @@ def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization
         st = model.lm_head.mean_stats()
         print(f"lm_head per call:   {st['total_ms']:.2f} ms (GPU wait + D2H {st['d2h_ms']:.2f}, INT8 scout + top-K "
               f"{st['scout_ms']:.2f}, FP16 re-score {st['rescore_ms']:.2f}) over {st['calls']} calls, "
-              f"{st['fallbacks']} full-FP16 fallbacks")
+              f"{model.lm_head.mode_name()}, rows re-scored {st['levels']} ({st['fallbacks']} full-FP16 fallbacks)")
     print("=" * 80)
     return generated_tokens, decode_tps
 
@@ -751,7 +759,8 @@ if __name__ == "__main__":
     ap.add_argument("--fp16-head", action="store_true", help="plain FP16 CPU lm_head (no INT8 scout)")
     ap.add_argument("--head-topk", type=int, default=DEFAULT_HEAD_TOPK, help="rows re-scored with the FP16 lm_head")
     ap.add_argument("--head-guard", type=float, default=DEFAULT_HEAD_GUARD,
-                    help="full FP16 lm_head when the INT8-valued rows hold more softmax mass than this (1 = never)")
+                    help="top_k = 0 sampling: escalate (then full FP16) while the INT8-valued rows hold more softmax "
+                         "mass than this at the sampling temperature (1 = never); greedy / top-k are certified exact")
     args = ap.parse_args()
     if args.no_tc_prefill:
         set_prefill_tc(enabled=False)

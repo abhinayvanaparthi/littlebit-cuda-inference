@@ -206,6 +206,7 @@ def phase_speed(args, model, tok, res):
             row = {"prefill_tok_s": round(n / t_pre, 1), "prefill_s": round(t_pre, 2),
                    "decode_tok_s": round((STEPS - 1) / t_dec, 2), "decode_ms": round(t_dec / (STEPS - 1) * 1e3, 2),
                    "head_ms": round(hs.get("total_ms", 0.0), 2), "head_fallbacks": hs.get("fallbacks"),
+                   "head_levels": hs.get("levels"),
                    "max_dedicated_mib": max_d, "max_nvidia_smi_mib": smp.max_smi,
                    "max_shared_mib": max_s, "base_shared_mib": base.get("shared_mib"),
                    "spill_mib": round(max_s - base.get("shared_mib", 0.0), 1), "samples": ns,
@@ -214,7 +215,7 @@ def phase_speed(args, model, tok, res):
             out.setdefault(offload, {})[str(n)] = row
             print(f"[speed] {offload:<6} {n:>6} tok: prefill {row['prefill_tok_s']:7.1f} tok/s ({t_pre:6.1f} s) | decode "
                   f"{row['decode_tok_s']:5.2f} tok/s ({row['decode_ms']:.1f} ms: head {row['head_ms']:.1f}, "
-                  f"{row['head_fallbacks']} FP16 fallbacks) | max dedicated {max_d:7.1f} MiB (nvidia-smi "
+                  f"{row['head_fallbacks']} FP16 fallbacks, rows {row['head_levels']}) | max dedicated {max_d:7.1f} MiB (nvidia-smi "
                   f"{smp.max_smi:.0f}) | shared {max_s:.1f} "
                   f"(spill {row['spill_mib']:+.1f}) | torch peak {row['torch_peak_alloc_mib']} / "
                   f"{row['torch_peak_reserved_mib']} MiB")
@@ -258,12 +259,19 @@ def main():
     ap.add_argument("--offloads", nargs="+", default=["pinned", "none"])
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 2048, 4096, 8192, 15360])
     ap.add_argument("--niah-tokens", type=int, default=15000)
+    ap.add_argument("--head-sampler", choices=["greedy", "legacy"], default="greedy",
+                    help="speed phase: tell the certified lm_head that decoding is greedy (default), or keep the "
+                         "default mass guard at T = 1 (legacy, the behaviour before the certified head)")
+    ap.add_argument("--tag", default="", help="suffix of the log / json names")
     args = ap.parse_args()
     os.makedirs("logs", exist_ok=True)
-    sys.stdout = Tee(f"logs/bench_kv_offload_{args.phase}.log")
-    args.json = f"logs/bench_kv_offload_{args.phase}.json"
+    name = f"logs/bench_kv_offload_{args.phase}{'_' + args.tag if args.tag else ''}"
+    sys.stdout = Tee(f"{name}.log")
+    args.json = f"{name}.json"
     res = {"args": {k: v for k, v in vars(args).items() if k != "json"}}
     model, tok = load_nf4_model(verbose=False)
+    if args.phase == "speed" and args.head_sampler == "greedy" and hasattr(model.lm_head, "set_sampling"):
+        model.lm_head.set_sampling(temperature=0)               # every step below picks the argmax
     {"ref": phase_ref, "parity": phase_parity, "speed": phase_speed, "niah": phase_niah}[args.phase](args, model, tok, res)
     json.dump(res, open(args.json, "w"), indent=1)
     print(f"[done] {args.json}")

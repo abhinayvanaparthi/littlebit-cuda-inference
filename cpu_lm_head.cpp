@@ -199,36 +199,37 @@ void rows_avx2(const int8_t* q, const float* s, const float* h, float* out, int6
 
 }  // namespace
 
-// sum_i exp(p[i] - m) accumulated in fp64. Every element goes through the same vector exp (masked tail lanes
-// read -inf -> exp = 0), so two calls over overlapping values give identical per-element terms and their
-// difference cancels exactly.
-double expsum(const float* p, int64_t n, float m, int isa) {
+// sum_i exp((p[i] - m) * it) accumulated in fp64 (it = 1 / T; it == 1 multiplies by 1.0, exact, so T = 1 gives the
+// same terms as a plain exp(p[i] - m)). Every element goes through the same vector exp (masked tail lanes read -inf
+// -> exp = 0), so two calls over overlapping values give identical per-element terms and their difference cancels.
+double expsum(const float* p, int64_t n, float m, int isa, float it = 1.f) {
     double acc = 0.0;
     if (isa == AVX512) {
-        const __m512 mv = _mm512_set1_ps(m), ninf = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+        const __m512 mv = _mm512_set1_ps(m), tv = _mm512_set1_ps(it);
+        const __m512 ninf = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
         __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
         for (int64_t i = 0; i < n; i += 16) {
             const int64_t left = n - i;
             const __mmask16 mk = left >= 16 ? static_cast<__mmask16>(0xFFFF) : static_cast<__mmask16>((1u << left) - 1);
-            const __m512 e = _mm512_exp_ps(_mm512_sub_ps(_mm512_mask_loadu_ps(ninf, mk, p + i), mv));
+            const __m512 e = _mm512_exp_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_mask_loadu_ps(ninf, mk, p + i), mv), tv));
             a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(e)));
             a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_castsi256_ps(
                      _mm512_extracti64x4_epi64(_mm512_castps_si512(e), 1))));
         }
         acc = _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
     } else if (isa == AVX2) {
-        const __m256 mv = _mm256_set1_ps(m);
+        const __m256 mv = _mm256_set1_ps(m), tv = _mm256_set1_ps(it);
         __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
         int64_t i = 0;
         for (; i + 8 <= n; i += 8) {
-            const __m256 e = _mm256_exp_ps(_mm256_sub_ps(_mm256_loadu_ps(p + i), mv));
+            const __m256 e = _mm256_exp_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(p + i), mv), tv));
             a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm256_castps256_ps128(e)));
             a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm256_extractf128_ps(e, 1)));
         }
         if (i < n) {                                     // pad the last partial vector with -inf
             alignas(32) float buf[8];
             for (int j = 0; j < 8; ++j) buf[j] = i + j < n ? p[i + j] : -std::numeric_limits<float>::infinity();
-            const __m256 e = _mm256_exp_ps(_mm256_sub_ps(_mm256_load_ps(buf), mv));
+            const __m256 e = _mm256_exp_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_load_ps(buf), mv), tv));
             a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm256_castps256_ps128(e)));
             a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(_mm256_extractf128_ps(e, 1)));
         }
@@ -236,10 +237,77 @@ double expsum(const float* p, int64_t n, float m, int isa) {
         _mm256_store_pd(t, _mm256_add_pd(a0, a1));
         acc = t[0] + t[1] + t[2] + t[3];
     } else {
-        for (int64_t i = 0; i < n; ++i) acc += static_cast<double>(std::exp(p[i] - m));
+        for (int64_t i = 0; i < n; ++i) acc += static_cast<double>(std::exp((p[i] - m) * it));
     }
     return acc;
 }
+
+// out16[perm[r]] = fp16(src[r]) for r in [0, n) (src / perm already offset to the range start)
+void to_half_scatter(const float* src, const int32_t* perm, at::Half* dst, int64_t n, bool f16c) {
+    int64_t i = 0;
+    if (f16c) {
+        alignas(16) uint16_t buf[8];
+        for (; i + 8 <= n; i += 8) {
+            _mm_store_si128(reinterpret_cast<__m128i*>(buf), _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
+            for (int j = 0; j < 8; ++j) dst[perm[i + j]] = c10::Half(buf[j], c10::Half::from_bits());
+        }
+    }
+    for (; i < n; ++i) dst[perm[i]] = static_cast<at::Half>(src[i]);
+}
+
+// Row r's GEMV for r in [r0, r1) with the chosen ISA.
+void gemv_rows(int use, const int8_t* qp, const float* sp, const float* hp, float* op, int64_t r0, int64_t r1, int64_t d,
+               int pf) {
+    if (r0 >= r1) return;
+    if (use == AVX512) rows_avx512(qp, sp, hp, op, r0, r1, d, pf);
+    else if (use == AVX2) rows_avx2(qp, sp, hp, op, r0, r1, d, pf);
+    else rows_scalar(qp, sp, hp, op, r0, r1, d);
+}
+
+// contiguous share [r0, r1) of rows [lo, hi) for thread t of n, aligned to 4-row blocks relative to lo
+inline void share(int64_t lo, int64_t hi, int t, int n, int64_t& r0, int64_t& r1) {
+    const int64_t blocks = (hi - lo + 3) / 4;
+    const int64_t b0 = blocks * t / n, b1 = blocks * (t + 1) / n;
+    r0 = lo + b0 * 4;
+    r1 = lo + b1 * 4 < hi ? lo + b1 * 4 : hi;
+}
+
+constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
+
+// Per-thread part of a top-k selection over sel[r], r in [r0, r1): the thread's top min(k, n) rows go to cand[t*k..],
+// and the largest sel[] of its remaining rows to rej[t] (nth_element while those values are still in its cache).
+void local_topk(const float* sel, int64_t r0, int64_t r1, int64_t k, int t, std::vector<int32_t>& cand,
+                std::vector<int64_t>& ncand, std::vector<float>& rej) {
+    const auto desc = [sel](int32_t a, int32_t b) { return sel[a] > sel[b]; };
+    std::vector<int32_t> loc(static_cast<size_t>(r1 - r0));
+    std::iota(loc.begin(), loc.end(), static_cast<int32_t>(r0));
+    const int64_t m = std::min<int64_t>(k, r1 - r0);
+    if (m < r1 - r0) std::nth_element(loc.begin(), loc.begin() + m, loc.end(), desc);
+    std::copy(loc.begin(), loc.begin() + m, cand.begin() + static_cast<size_t>(t) * k);
+    ncand[t] = m;
+    float rj = NEG_INF;
+    for (size_t i = static_cast<size_t>(m); i < loc.size(); ++i) rj = sel[loc[i]] > rj ? sel[loc[i]] : rj;
+    rej[t] = rj;
+}
+
+// Merge of the per-thread candidates: the k rows with the largest sel[] go to ip (unordered); returns the largest
+// sel[] over every row NOT selected (the (k+1)-th largest value; -inf if all rows are selected).
+float merge_topk(const float* sel, int64_t k, int nt, const std::vector<int32_t>& cand, const std::vector<int64_t>& ncand,
+                 const std::vector<float>& rej, int64_t* ip) {
+    std::vector<int32_t> all;
+    all.reserve(cand.size());
+    for (int t = 0; t < nt; ++t)
+        all.insert(all.end(), cand.begin() + static_cast<size_t>(t) * k, cand.begin() + static_cast<size_t>(t) * k + ncand[t]);
+    TORCH_CHECK(static_cast<int64_t>(all.size()) >= k, "not enough candidates");
+    const auto desc = [sel](int32_t a, int32_t b) { return sel[a] > sel[b]; };
+    if (static_cast<int64_t>(all.size()) > k) std::nth_element(all.begin(), all.begin() + k, all.end(), desc);
+    float ub = NEG_INF;
+    for (int t = 0; t < nt; ++t) ub = rej[t] > ub ? rej[t] : ub;
+    for (size_t i = static_cast<size_t>(k); i < all.size(); ++i) ub = sel[all[i]] > ub ? sel[all[i]] : ub;
+    for (int64_t i = 0; i < k; ++i) ip[i] = all[i];
+    return ub;
+}
+
 
 // fp32 -> fp16, round to nearest even (as torch's .to(torch.float16)); F16C on AVX2/AVX-512 CPUs.
 void to_half(const float* src, at::Half* dst, int64_t n, bool f16c) {
@@ -251,19 +319,27 @@ void to_half(const float* src, at::Half* dst, int64_t n, bool f16c) {
     for (; i < n; ++i) dst[i] = static_cast<at::Half>(src[i]);
 }
 
-// q int8 [V, D] contiguous, scale fp32 [V], h fp32 [D], out fp32 [V] (written in place).
-// k > 0: also selects the k rows with the largest out[] into idx (int64 [k], unordered): every thread picks the
-// top k of its own row range (nth_element while those values are still in its cache), then one thread picks
-// the top k of the n*k candidates. Ties at the k-th value may be resolved either way.
-// out16 (fp16 [V], optional): out[] rounded to fp16.
-// Returns {M, S, T}: M = max(out), S = sum_r exp(out[r] - M) in fp64 (the scout's softmax normalizer at T = 1),
-// T = the part of S from rows not in idx (0 when k == 0).
+// q int8 [V, D] contiguous, scale fp32 [V], h fp32 [D], out fp32 [V] (written in place). Rows are "scout rows": the
+// caller may store them in any order (TwoStageCPUHead: token-frequency order) and passes perm [V] (scout row -> token
+// id) so that out16 comes back in token order.
+// k > 0: also selects the k rows with the largest selection value into idx (int64 [k], unordered scout rows): every
+// thread picks the top k of its own row range (nth_element while those values are still in its cache), then one
+// thread picks the top k of the n*k candidates. Ties at the k-th value may be resolved either way.
+//   selection value = out[r], or, with beta (fp32 [V]), the certified upper bound key[r] = out[r] + beta[r] * hn
+//   (written to key, fp32 [V]); hn = ||h||_2 (see cpu_lm_head_ops.py for the bound).
+// out16 (fp16 [V], optional): out[] rounded to fp16, at out16[perm[r]] (or out16[r] without perm).
+// row_start > 0: rows [0, row_start) of out were already computed (int8_rows, the split hook); only the rest is
+// multiplied, everything else (max, keys, fp16, selection, sums) covers all rows.
+// Returns {M, S, Tail, UB}: M = max(out), S = sum_r exp((out[r] - M) * inv_t) in fp64 (the scout's softmax
+// normalizer at T = 1 / inv_t), Tail = the part of S from rows not in idx (0 when k == 0), UB = the largest
+// selection value over the rows NOT in idx (k == 0: over all rows; -inf if every row is selected).
 // Everything runs inside one OpenMP region on this extension's threads, so no torch (Intel OpenMP) parallel op
 // runs between two calls.
 // isa: -1 = best available; threads: <= 0 = OpenMP default; pf: software-prefetch distance in 4-row blocks.
 std::vector<double> int8_gemv(torch::Tensor q, torch::Tensor scale, torch::Tensor h, torch::Tensor out, int64_t k,
                               torch::Tensor idx, c10::optional<torch::Tensor> out16, int64_t isa, int64_t threads,
-                              int64_t pf) {
+                              int64_t pf, c10::optional<torch::Tensor> beta, double hn, c10::optional<torch::Tensor> key,
+                              c10::optional<torch::Tensor> perm, double inv_t, int64_t row_start) {
     TORCH_CHECK(q.device().is_cpu() && q.dtype() == torch::kInt8 && q.dim() == 2 && q.is_contiguous(), "q: int8 [V, D] CPU");
     const int64_t v = q.size(0), d = q.size(1);
     TORCH_CHECK(d % 64 == 0, "hidden size must be a multiple of 64");
@@ -271,12 +347,27 @@ std::vector<double> int8_gemv(torch::Tensor q, torch::Tensor scale, torch::Tenso
     TORCH_CHECK(h.dtype() == torch::kFloat32 && h.is_contiguous() && h.numel() == d, "h: fp32 [D]");
     TORCH_CHECK(out.dtype() == torch::kFloat32 && out.is_contiguous() && out.numel() == v, "out: fp32 [V]");
     TORCH_CHECK(k >= 0 && k <= v, "k out of range");
+    TORCH_CHECK(row_start >= 0 && row_start <= v, "row_start out of range");
     if (k > 0)
         TORCH_CHECK(idx.dtype() == torch::kInt64 && idx.is_contiguous() && idx.numel() == k, "idx: int64 [k]");
     at::Half* hp16 = nullptr;
     if (out16.has_value() && out16->defined()) {
         TORCH_CHECK(out16->dtype() == torch::kFloat16 && out16->is_contiguous() && out16->numel() == v, "out16: fp16 [V]");
         hp16 = out16->data_ptr<at::Half>();
+    }
+    const float* bp = nullptr;
+    float* kp = nullptr;
+    if (beta.has_value() && beta->defined()) {
+        TORCH_CHECK(beta->dtype() == torch::kFloat32 && beta->is_contiguous() && beta->numel() == v, "beta: fp32 [V]");
+        TORCH_CHECK(key.has_value() && key->defined() && key->dtype() == torch::kFloat32 && key->is_contiguous() &&
+                    key->numel() == v, "key: fp32 [V] (required with beta)");
+        bp = beta->data_ptr<float>();
+        kp = key->data_ptr<float>();
+    }
+    const int32_t* pp = nullptr;
+    if (perm.has_value() && perm->defined()) {
+        TORCH_CHECK(perm->dtype() == torch::kInt32 && perm->is_contiguous() && perm->numel() == v, "perm: int32 [V]");
+        pp = perm->data_ptr<int32_t>();
     }
     const Isa best = best_isa();
     const Isa use = isa < 0 ? best : static_cast<Isa>(isa);
@@ -286,64 +377,125 @@ std::vector<double> int8_gemv(torch::Tensor q, torch::Tensor scale, torch::Tenso
     const float* sp = scale.data_ptr<float>();
     const float* hp = h.data_ptr<float>();
     float* op = out.data_ptr<float>();
+    const float* sel = bp ? kp : op;
+    const float hnf = static_cast<float>(hn), itf = static_cast<float>(inv_t);
     const int nt = threads > 0 ? static_cast<int>(threads) : omp_get_max_threads();
     std::vector<int32_t> cand(k > 0 ? static_cast<size_t>(nt) * k : 0);
     std::vector<int64_t> ncand(nt, 0);
-    std::vector<float> tmax(nt, -std::numeric_limits<float>::infinity());
+    std::vector<float> tmax(nt, NEG_INF), rej(nt, NEG_INF);
     std::vector<double> tsum(nt, 0.0);
-    const auto desc = [op](int32_t a, int32_t b) { return op[a] > op[b]; };
 #pragma omp parallel num_threads(nt)
     {
         const int t = omp_get_thread_num(), n = omp_get_num_threads();
-        // contiguous row range per thread, aligned to 4-row blocks
-        const int64_t blocks = (v + 3) / 4;
-        const int64_t b0 = blocks * t / n, b1 = blocks * (t + 1) / n;
-        const int64_t r0 = b0 * 4, r1 = b1 * 4 < v ? b1 * 4 : v;
+        int64_t g0, g1, r0, r1;
+        share(row_start, v, t, n, g0, g1);              // rows this thread multiplies
+        gemv_rows(use, qp, sp, hp, op, g0, g1, d, static_cast<int>(pf));
+        share(0, v, t, n, r0, r1);                      // rows it post-processes (== g0, g1 when row_start == 0)
+        if (row_start > 0) {
+#pragma omp barrier
+        }
         if (r0 < r1) {
-            if (use == AVX512) rows_avx512(qp, sp, hp, op, r0, r1, d, static_cast<int>(pf));
-            else if (use == AVX2) rows_avx2(qp, sp, hp, op, r0, r1, d, static_cast<int>(pf));
-            else rows_scalar(qp, sp, hp, op, r0, r1, d);
-            float lm = tmax[t];
+            float lm = NEG_INF;
             for (int64_t r = r0; r < r1; ++r) lm = op[r] > lm ? op[r] : lm;
             tmax[t] = lm;
-            if (hp16) to_half(op + r0, hp16 + r0, r1 - r0, f16c);
+            if (bp)
+                for (int64_t r = r0; r < r1; ++r) kp[r] = op[r] + bp[r] * hnf;
+            if (hp16) {
+                if (pp) to_half_scatter(op + r0, pp + r0, hp16, r1 - r0, f16c);
+                else to_half(op + r0, hp16 + r0, r1 - r0, f16c);
+            }
             if (k > 0) {
-                std::vector<int32_t> loc(static_cast<size_t>(r1 - r0));
-                std::iota(loc.begin(), loc.end(), static_cast<int32_t>(r0));
-                const int64_t m = std::min<int64_t>(k, r1 - r0);
-                if (m < r1 - r0) std::nth_element(loc.begin(), loc.begin() + m, loc.end(), desc);
-                std::copy(loc.begin(), loc.begin() + m, cand.begin() + static_cast<size_t>(t) * k);
-                ncand[t] = m;
+                local_topk(sel, r0, r1, k, t, cand, ncand, rej);
+            } else {
+                float lk = NEG_INF;
+                for (int64_t r = r0; r < r1; ++r) lk = sel[r] > lk ? sel[r] : lk;
+                rej[t] = lk;
             }
         }
 #pragma omp barrier
-        float gm = -std::numeric_limits<float>::infinity();
+        float gm = NEG_INF;
         for (int i = 0; i < nt; ++i) gm = tmax[i] > gm ? tmax[i] : gm;
-        tsum[t] = r0 < r1 ? expsum(op + r0, r1 - r0, gm, use) : 0.0;
+        tsum[t] = r0 < r1 ? expsum(op + r0, r1 - r0, gm, use, itf) : 0.0;
     }
-    float gm = -std::numeric_limits<float>::infinity();
+    float gm = NEG_INF;
     double total = 0.0;
     for (int i = 0; i < nt; ++i) {
         gm = tmax[i] > gm ? tmax[i] : gm;
         total += tsum[i];
     }
     if (k > 0) {
-        std::vector<int32_t> all;
-        all.reserve(cand.size());
-        for (int t = 0; t < nt; ++t)
-            all.insert(all.end(), cand.begin() + static_cast<size_t>(t) * k, cand.begin() + static_cast<size_t>(t) * k + ncand[t]);
-        TORCH_CHECK(static_cast<int64_t>(all.size()) >= k, "not enough candidates");
-        if (static_cast<int64_t>(all.size()) > k) std::nth_element(all.begin(), all.begin() + k, all.end(), desc);
         int64_t* ip = idx.data_ptr<int64_t>();
-        std::vector<float> sel(static_cast<size_t>(k));
-        for (int64_t i = 0; i < k; ++i) {
-            ip[i] = all[i];
-            sel[i] = op[all[i]];
-        }
-        const double s_sel = expsum(sel.data(), k, gm, use);
-        return {static_cast<double>(gm), total, total - s_sel > 0.0 ? total - s_sel : 0.0};
+        const float ub = merge_topk(sel, k, nt, cand, ncand, rej, ip);
+        std::vector<float> chosen(static_cast<size_t>(k));
+        for (int64_t i = 0; i < k; ++i) chosen[i] = op[ip[i]];
+        const double s_sel = expsum(chosen.data(), k, gm, use, itf);
+        return {static_cast<double>(gm), total, total - s_sel > 0.0 ? total - s_sel : 0.0, static_cast<double>(ub)};
     }
-    return {static_cast<double>(gm), total, 0.0};
+    float ub = NEG_INF;
+    for (int i = 0; i < nt; ++i) ub = rej[i] > ub ? rej[i] : ub;
+    return {static_cast<double>(gm), total, 0.0, static_cast<double>(ub)};
+}
+
+// Split hook, first half: out[r] for scout rows r in [r0, r1) only (same arithmetic as int8_gemv). Returns
+// {argmax row, its value} over that range (lowest row on ties). int8_gemv(..., row_start = r1) finishes the rest.
+std::vector<double> int8_rows(torch::Tensor q, torch::Tensor scale, torch::Tensor h, torch::Tensor out, int64_t r0,
+                              int64_t r1, int64_t isa, int64_t threads) {
+    TORCH_CHECK(q.dtype() == torch::kInt8 && q.dim() == 2 && q.is_contiguous(), "q: int8 [V, D]");
+    const int64_t v = q.size(0), d = q.size(1);
+    TORCH_CHECK(d % 64 == 0 && out.numel() == v && out.dtype() == torch::kFloat32 && h.numel() == d &&
+                h.dtype() == torch::kFloat32 && scale.numel() == v, "shapes / dtypes");
+    TORCH_CHECK(0 <= r0 && r0 < r1 && r1 <= v, "row range");
+    const Isa best = best_isa();
+    const Isa use = isa < 0 ? best : static_cast<Isa>(isa);
+    TORCH_CHECK(use <= best, "ISA not supported here");
+    const int8_t* qp = q.data_ptr<int8_t>();
+    const float* sp = scale.data_ptr<float>();
+    const float* hp = h.data_ptr<float>();
+    float* op = out.data_ptr<float>();
+    const int nt = threads > 0 ? static_cast<int>(threads) : omp_get_max_threads();
+    std::vector<float> bv(nt, NEG_INF);
+    std::vector<int64_t> br(nt, -1);
+#pragma omp parallel num_threads(nt)
+    {
+        const int t = omp_get_thread_num(), n = omp_get_num_threads();
+        int64_t a, b;
+        share(r0, r1, t, n, a, b);
+        gemv_rows(use, qp, sp, hp, op, a, b, d, 0);
+        for (int64_t r = a; r < b; ++r)
+            if (op[r] > bv[t]) { bv[t] = op[r]; br[t] = r; }
+    }
+    float best_v = NEG_INF;
+    int64_t best_r = -1;
+    for (int i = 0; i < nt; ++i)                         // shares are in row order: strict > keeps the lowest row
+        if (br[i] >= 0 && bv[i] > best_v) { best_v = bv[i]; best_r = br[i]; }
+    return {static_cast<double>(best_r), static_cast<double>(best_v)};
+}
+
+// Escalation: the k rows with the largest vals[] (fp32 [V]) into idx (int64 [k], unordered); returns the largest
+// vals[] over the rows not selected (the (k+1)-th largest; -inf if k == V).
+double select_topk(torch::Tensor vals, int64_t k, torch::Tensor idx, int64_t threads) {
+    TORCH_CHECK(vals.dtype() == torch::kFloat32 && vals.is_contiguous(), "vals: fp32 [V]");
+    const int64_t v = vals.numel();
+    TORCH_CHECK(k > 0 && k <= v && idx.dtype() == torch::kInt64 && idx.is_contiguous() && idx.numel() == k, "idx: int64 [k]");
+    const float* sel = vals.data_ptr<float>();
+    const int nt = threads > 0 ? static_cast<int>(threads) : omp_get_max_threads();
+    std::vector<int32_t> cand(static_cast<size_t>(nt) * k);
+    std::vector<int64_t> ncand(nt, 0);
+    std::vector<float> rej(nt, NEG_INF);
+#pragma omp parallel num_threads(nt)
+    {
+        const int t = omp_get_thread_num(), n = omp_get_num_threads();
+        int64_t r0, r1;
+        share(0, v, t, n, r0, r1);
+        if (r0 < r1) local_topk(sel, r0, r1, k, t, cand, ncand, rej);
+    }
+    return static_cast<double>(merge_topk(sel, k, nt, cand, ncand, rej, idx.data_ptr<int64_t>()));
+}
+
+// sum exp((vals[i] - m) * inv_t) in fp64 with the same per-element vector exp as int8_gemv's sums
+double expsum_t(torch::Tensor vals, double m, double inv_t) {
+    TORCH_CHECK(vals.dtype() == torch::kFloat32 && vals.is_contiguous(), "vals: fp32");
+    return expsum(vals.data_ptr<float>(), vals.numel(), static_cast<float>(m), best_isa(), static_cast<float>(inv_t));
 }
 
 py::dict cpu_features() {
@@ -365,9 +517,18 @@ py::dict cpu_features() {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("int8_gemv", &int8_gemv, "per-row INT8 x fp32 GEMV (fp32 accumulate) + optional top-k row selection, "
-          "fp16 copy and softmax normalizer; returns [max, sum exp(out - max)]",
+    m.def("int8_gemv", &int8_gemv, "per-row INT8 x fp32 GEMV (fp32 accumulate) + optional top-k row selection "
+          "(by value or certified upper bound), fp16 copy (optionally permuted) and softmax sums; returns "
+          "[max, sum exp((out - max) / T), unselected part, largest unselected selection value]",
           py::arg("q"), py::arg("scale"), py::arg("h"), py::arg("out"), py::arg("k"), py::arg("idx"),
-          py::arg("out16") = py::none(), py::arg("isa") = -1, py::arg("threads") = 0, py::arg("pf") = 0);
+          py::arg("out16") = py::none(), py::arg("isa") = -1, py::arg("threads") = 0, py::arg("pf") = 0,
+          py::arg("beta") = py::none(), py::arg("hn") = 0.0, py::arg("key") = py::none(), py::arg("perm") = py::none(),
+          py::arg("inv_t") = 1.0, py::arg("row_start") = 0);
+    m.def("int8_rows", &int8_rows, "split hook: scout rows [r0, r1) only; returns [argmax row, value]",
+          py::arg("q"), py::arg("scale"), py::arg("h"), py::arg("out"), py::arg("r0"), py::arg("r1"),
+          py::arg("isa") = -1, py::arg("threads") = 0);
+    m.def("select_topk", &select_topk, "top-k rows of vals into idx; returns the (k+1)-th largest value",
+          py::arg("vals"), py::arg("k"), py::arg("idx"), py::arg("threads") = 0);
+    m.def("expsum_t", &expsum_t, "sum exp((vals - m) * inv_t) in fp64", py::arg("vals"), py::arg("m"), py::arg("inv_t"));
     m.def("cpu_features", &cpu_features, "CPUID / XGETBV SIMD support and the ISA int8_gemv uses");
 }

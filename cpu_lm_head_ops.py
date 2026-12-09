@@ -1,21 +1,45 @@
 """
-cpu_lm_head_ops.py - two-stage CPU lm_head: INT8 scout over all rows + exact FP16 re-score of the top-K.
+cpu_lm_head_ops.py - two-stage CPU lm_head: INT8 scout over all rows + exact FP16 re-score of a certified top set.
 
   Stage A (scout)  cpu_lm_head.cpp int8_gemv: per-row symmetric INT8 copy of lm_head (0.62 GB) x fp32 hidden,
-                   fp32 accumulate -> approximate logits for all 151,936 rows (half the bytes of the FP16 pass).
-  Stage B (judge)  top-K rows by approximate logit are re-scored with torch's FP16 F.linear on the original FP16
-                   rows. Gathered-row F.linear is bit-identical to the same rows of the full FP16 F.linear
-                   (checked in test_cpu_lm_head.py), so the K winners carry exactly the logits of the FP16 head.
-  Output           fp16 logits [.., V]: exact FP16-head values on the K re-scored rows, INT8 scout values
-                   (rounded to fp16) everywhere else. Inputs with more than one row (the eager path's full-prompt
-                   prefill) use the plain FP16 head.
-  Guard            tail = softmax mass (T = 1, scout values for the rows not re-scored, exact values for the K) of
-                   the rows that were not re-scored. If tail > guard, the token falls back to the full FP16 head
-                   (bit-identical output). Below it, the rows that still carry INT8 values hold < guard of the
-                   probability mass together (at T = 1; less at T < 1), so each of them has probability < guard
-                   and they move the softmax normalizer by < guard; every row above that carries its exact logit.
+                   fp32 accumulate -> approximate logits a_i for all 151,936 rows (half the bytes of the FP16 pass).
+                   Scout rows are stored in token-frequency order (perm: scout row -> token id, from
+                   <ckpt>/lm_head_order.safetensors, calibrate_head_order.py), so a prefix of the rows holds the
+                   likely tokens (the split hook below); the logits come back in token order.
+  Stage B (judge)  the K rows with the largest certified upper bound are re-scored with torch's FP16 F.linear on the
+                   original FP16 rows. Gathered-row F.linear is bit-identical to the same rows of the full FP16 F.linear
+                   (test_cpu_lm_head.py), so the re-scored rows carry exactly the logits of the FP16 head.
+  Output           fp16 logits [.., V]: exact FP16-head values on the re-scored rows, INT8 scout values (rounded to
+                   fp16) everywhere else. Inputs with more than one row use the plain FP16 head.
 
-  head = TwoStageCPUHead(fp16_weight, topk=512)   # keeps .weight (fp16) like run_qwen3_int2.CPUHeadWrapper
+  Certified bound  w_i = s_i q_i + e_i exactly (e_i = INT8 rounding residual, |e_ij| <= s_i / 2). For any hidden h:
+                     |z_i - a_i| <= beta_i ||h||_2,   beta_i = ||e_i||_2 + gamma (s_i ||q_i|| + ||w_i||)
+                   (Cauchy-Schwarz on e_i . h, plus fp32 accumulation error of the scout and of the FP16 head,
+                   gamma = D u / (1 - D u), u = 2^-24), all inflated slightly; z_i is then rounded to fp16, covered
+                   by a relative margin 2^-10 in the comparison. beta is precomputed at load (one fp32 per row).
+                   key_i = a_i + beta_i ||h|| >= z_i for every row; selection is by key, so UB = the largest key of
+                   the rows NOT re-scored bounds every unscored exact logit.
+  Certification    (set_sampling tells the head how its logits will be used; the samplers of server_littlebit.py,
+                   eval_nf4.py, run_qwen3_nf4.py: repetition penalty -> temperature -> top-k -> top-p)
+                   * greedy (T <= 0) / top-k sampling (0 < top_k < V): the top-k set after the repetition penalty is
+                     certified when the k-th largest penalized exact logit > UB (+ margin). The penalty only lowers
+                     logits (x / p for x > 0, x * p otherwise), so unscored rows stay below UB; temperature and top-p
+                     act only inside the top-k set, whose members and logits are then exact -> the sampler's active
+                     set, logits and probabilities are bit-identical to the FP16 head's (k = 1: the argmax), given a
+                     sampler whose tie order depends only on those values (topk_canonical below; plain torch.topk
+                     orders equal fp16 logits by the whole vector, for the FP16 head as much as for this one).
+                   * top_k = 0 (full-vocabulary softmax, eval_nf4 / run_qwen3_nf4): an exact full softmax needs every
+                     logit, so this mode is mass-guarded, not certified: the INT8-valued rows' share of the softmax
+                     at the ACTUAL temperature must be <= guard (default 0.01). For those (lowest) rows that share
+                     only shrinks as T drops, so this is never weaker than the former T = 1 guard.
+  Escalation       if a level does not certify: re-score K = 512 -> 4,096 -> 16,384 rows (top by key), and only then
+                   the full FP16 head (bit-identical output). Default sampling spec (set_sampling() with no
+                   arguments): the former behaviour, mass guard at T = 1.
+  Split hook       early_rows = N (with on_guess): rows [0, N) of the scout run first, on_guess(token id of their
+                   argmax) is called, then the remaining rows; identical output (prep for overlapping the head with
+                   the next GPU step).
+
+  head = TwoStageCPUHead(fp16_weight, topk=512, order=perm)   # keeps .weight (fp16) like run_qwen3_int2.CPUHeadWrapper
 """
 import os
 import time
@@ -27,6 +51,10 @@ from torch.utils.cpp_extension import load
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 BUILD_DIR = os.path.join(CURRENT_DIR, "build_cpu_lm_head")
+HEAD_ORDER_FILE = "lm_head_order.safetensors"
+LADDER = (512, 4096, 16384)
+REL_MARGIN = 2.0 ** -10                     # covers the fp16 rounding of the FP16 head's output (2^-11 relative)
+ABS_MARGIN = 1e-5
 _EXT = None
 
 
@@ -40,41 +68,86 @@ def get_head_ext():
 
 
 @torch.no_grad()
-def quantize_rows_int8(weight, chunk=1024):
-    """Per-row symmetric INT8: scale = max|w| / 127, q = round(w / scale). weight fp16 [V, D] (CPU).
-    Small chunks: the fp32 temporaries stay cached by the CPU allocator (8192 rows kept ~0.45 GiB more RAM)."""
+def topk_canonical(x, k):
+    """x [1, V] float -> (vals, idx) [1, k]: the k largest with ties broken by the lowest token id, ordered by (value
+    desc, id asc). torch.topk's order (and, at the k-th value, its choice) among equal values depends on the whole
+    vector; this result depends only on the values >= the k-th largest. fp16 logits tie often, so a sampler that
+    must be reproducible (server_littlebit.sample, the certified head's bit-identity) uses this."""
+    kth = torch.topk(x, k, dim=-1).values[..., -1:]
+    gt = (x[0] > kth[0]).nonzero()[:, 0]
+    eq = (x[0] == kth[0]).nonzero()[:, 0][: k - gt.numel()]       # nonzero is in ascending id order
+    idx = torch.sort(torch.cat([gt, eq])).values                    # id asc ...
+    vals = x[0, idx]
+    o = torch.sort(vals, descending=True, stable=True).indices      # ... then value desc (stable keeps id asc)
+    return vals[o][None], idx[o][None]
+
+
+def load_head_order(checkpoint_dir):
+    """perm int64 [V] (scout row -> token id, most frequent first) or None."""
+    path = os.path.join(checkpoint_dir, HEAD_ORDER_FILE)
+    if not os.path.exists(path):
+        return None
+    from safetensors import safe_open
+    with safe_open(path, framework="pt", device="cpu") as f:
+        return f.get_tensor("perm").long()
+
+
+@torch.no_grad()
+def quantize_rows_int8(weight, chunk=1024, order=None):
+    """Per-row symmetric INT8: scale = max|w| / 127, q = round(w / scale), rows taken in `order` (scout row j = token
+    order[j]; None = identity). Also the certified error coefficient beta [V] (see the module docstring).
+    weight fp16 [V, D] (CPU). Small chunks: the fp32 temporaries stay cached by the CPU allocator."""
     v, d = weight.shape
+    u = 2.0 ** -24
+    gamma = d * u / (1 - d * u)
     q = torch.empty(v, d, dtype=torch.int8)
     scale = torch.empty(v, dtype=torch.float32)
+    beta = torch.empty(v, dtype=torch.float32)
     for s in range(0, v, chunk):
-        w = weight[s:s + chunk].float()
+        w = (weight[s:s + chunk] if order is None else weight.index_select(0, order[s:s + chunk])).float()
         sc = w.abs().amax(dim=1) / 127.0
         sc = torch.where(sc > 0, sc, torch.ones_like(sc))
-        q[s:s + chunk] = torch.round(w / sc[:, None]).clamp_(-127, 127).to(torch.int8)
+        qq = torch.round(w / sc[:, None]).clamp_(-127, 127)
+        e = w - sc[:, None] * qq
+        # fp32 evaluation of e and of the norms: inflated by 1e-3 relative + 1e-3 * s absolute (rounding slack)
+        b = e.norm(dim=1) * (1 + 1e-3) + 1e-3 * sc + gamma * (sc * qq.norm(dim=1) + w.norm(dim=1)) * (1 + 1e-3)
+        q[s:s + chunk] = qq.to(torch.int8)
         scale[s:s + chunk] = sc
-    return q, scale
+        beta[s:s + chunk] = b
+    return q, scale, beta
 
 
 class TwoStageCPUHead(nn.Module):
-    """INT8 scout + exact FP16 top-K re-score. Drop-in for run_qwen3_int2.CPUHeadWrapper."""
+    """INT8 scout + certified exact FP16 re-score. Drop-in for run_qwen3_int2.CPUHeadWrapper."""
 
-    def __init__(self, weight, topk=512, guard=None, threads=None, isa=-1, prefetch=0):
+    def __init__(self, weight, topk=512, guard=None, threads=None, isa=-1, prefetch=0, order=None, ladder=None):
         super().__init__()
         self.weight = nn.Parameter(weight.cpu().to(torch.float16).contiguous(), requires_grad=False)
         self.ext = get_head_ext()
         self.features = self.ext.cpu_features()
+        v = self.weight.shape[0]
+        if order is not None:
+            order = order.long().cpu()
+            assert order.numel() == v and torch.equal(torch.sort(order).values, torch.arange(v)), "order: a permutation"
+        self.perm = order if order is not None else torch.arange(v)           # scout row -> token id
+        self.inv_perm = torch.empty(v, dtype=torch.long)                      # token id -> scout row
+        self.inv_perm[self.perm] = torch.arange(v)
+        self.perm32 = self.perm.to(torch.int32) if order is not None else None
+        self.ordered = order is not None
         t0 = time.perf_counter()
-        self.q, self.scale = quantize_rows_int8(self.weight.data)
+        self.q, self.scale, self.beta = quantize_rows_int8(self.weight.data, order=order)
         self.quantize_s = time.perf_counter() - t0
         # physical cores (torch's default intra-op count): hyper-threads only add contention on the memory bus
         self.threads = int(threads) if threads else torch.get_num_threads()
         self.isa, self.prefetch = int(isa), int(prefetch)
         self.topk = int(topk)
-        self.guard = guard                                    # None: never fall back (tail mass still measured)
-        self.last_tail = 0.0
-        v = self.weight.shape[0]
-        self.approx = torch.empty(v, dtype=torch.float32)
-        self.idx = torch.empty(self.topk, dtype=torch.long)
+        self._ladder = tuple(ladder) if ladder else LADDER    # escalation sizes after the first level (topk)
+        self.guard = guard                                    # mass mode: None = never escalate; < 0 = always full
+        self.last_tail, self.last_level, self.last_ub = 0.0, 0, float("-inf")
+        self.approx = torch.empty(v, dtype=torch.float32)     # scout values, scout-row order
+        self.key = torch.empty(v, dtype=torch.float32)        # certified upper bounds, scout-row order
+        self.idx = torch.empty(self.topk, dtype=torch.long)   # scout rows re-scored at the first level
+        self._mark = torch.zeros(v, dtype=torch.bool)
         self.pinned = torch.cuda.is_available()
         self.out16 = torch.empty(v, dtype=torch.float16, pin_memory=self.pinned)
         self.h_cpu = torch.empty(1, weight.shape[1], dtype=torch.float16, pin_memory=self.pinned)
@@ -82,17 +155,82 @@ class TwoStageCPUHead(nn.Module):
         # called right after the hidden state reached the CPU, before the ~17 ms CPU GEMV: the pinned-RAM KV cache
         # queues the next step's first two layer copies there (the GPU is idle and its single copy engine free)
         self.after_d2h = None
-        self.stats = {"calls": 0, "fallbacks": 0, "d2h_ms": 0.0, "scout_ms": 0.0, "rescore_ms": 0.0, "total_ms": 0.0}
+        # split hook (prep for overlapping the head with the next GPU step): 0 = one fused scout call
+        self.early_rows, self.on_guess, self.last_guess = 0, None, None
+        self.set_sampling()
+        self.reset_stats()
 
-    def scout(self, h16, k=0, out16=None):
-        """Stage A: approximate logits fp32 [V] for one fp16 hidden row [1, D] (CPU); with k > 0 also the indices
-        of the k largest (unordered, selected inside the GEMV threads); out16 gets the fp16 rounding.
-        Returns approx, idx, (max(approx), sum exp(approx - max), the part of that sum outside idx)."""
+    # ---- how the logits will be used ----
+    def set_sampling(self, temperature=1.0, top_k=0, top_p=1.0, repetition_penalty=1.0, seen=None):
+        """Sampler of the caller: repetition penalty (on tokens where seen [V] bool, CPU, is True) -> temperature
+        (<= 0: greedy) -> top-k (0 / >= V: off) -> top-p. No arguments: the default mass guard at T = 1."""
+        v = self.weight.shape[0]
+        if seen is not None:
+            assert seen.device.type == "cpu" and seen.dtype == torch.bool and seen.numel() == v, "seen: CPU bool [V]"
+            seen = seen.reshape(-1)
+        if temperature is None or temperature <= 0:
+            k = 1
+        elif top_k and 0 < top_k < v:
+            k = int(top_k)
+        else:
+            k = 0
+        self.spec = {"k": k, "inv_t": 1.0 / temperature if k == 0 else 1.0,
+                     "penalty": float(repetition_penalty or 1.0), "seen": seen, "top_p": top_p}
+
+    def mode_name(self):
+        k = self.spec["k"]
+        return "greedy" if k == 1 else (f"top-{k}" if k else f"mass(T={1 / self.spec['inv_t']:g})")
+
+    # ---- Stage A ----
+    def scout(self, h16, k=0, out16=None, row_start=0):
+        """Stage A for one fp16 hidden row [1, D] (CPU): approximate logits (scout-row order) into self.approx,
+        certified keys into self.key, with k > 0 the k scout rows with the largest key; out16 gets the fp16 rounding
+        in token order. Returns approx, idx (scout rows), (max(approx), S, S outside idx, UB) where S are the sums
+        exp((approx - max) / T) at the current spec's temperature and UB the largest key outside idx."""
         if k and self.idx.numel() != k:
             self.idx = torch.empty(k, dtype=torch.long)
-        norm = self.ext.int8_gemv(self.q, self.scale, h16.reshape(-1).float(), self.approx, k, self.idx, out16,
-                                  self.isa, self.threads, self.prefetch)
-        return self.approx, (self.idx if k else None), norm
+        hf = h16.reshape(-1).float()
+        hn = float(torch.linalg.vector_norm(hf, dtype=torch.float64)) * (1 + 1e-6)
+        res = self.ext.int8_gemv(self.q, self.scale, hf, self.approx, k, self.idx, out16, self.isa, self.threads,
+                                 self.prefetch, self.beta, hn, self.key, self.perm32, self.spec["inv_t"], row_start)
+        return self.approx, (self.idx if k else None), res
+
+    def approx_tokens(self):
+        """The last scout's approximate logits in token order."""
+        return self.approx[self.inv_perm]
+
+    def guess(self, h16, n_rows):
+        """Split hook, first half: scout rows [0, n_rows) only; token id of their argmax (lowest row on ties)."""
+        r, _ = self.ext.int8_rows(self.q, self.scale, h16.reshape(-1).float(), self.approx, 0, n_rows, self.isa,
+                                  self.threads)
+        return int(self.perm[int(r)])
+
+    # ---- certification ----
+    def _penalized(self, exact, ids):
+        vals = exact.float()
+        sp = self.spec
+        if sp["penalty"] != 1.0 and sp["seen"] is not None:
+            p = sp["penalty"]
+            vals = torch.where(sp["seen"][ids], torch.where(vals > 0, vals / p, vals * p), vals)
+        return vals
+
+    def _tail(self, exact, gm, tail):
+        if self.spec["k"] != 0:                               # certified modes never look at the mass
+            return 0.0
+        s_k = (exact.double() - gm).mul_(self.spec["inv_t"]).exp_().sum().item()
+        return tail / (tail + s_k) if tail + s_k > 0 else 0.0
+
+    def _certified(self, exact, ids, ub, frac):
+        k = self.spec["k"]
+        if k == 0:                                            # mass guard at the sampler's temperature
+            return self.guard is None or frac <= self.guard
+        if ub == float("-inf"):
+            return True
+        vals = self._penalized(exact, ids)
+        if vals.numel() < k:
+            return False
+        tk = float(vals.max()) if k == 1 else float(vals.topk(k).values[-1])
+        return tk > ub + abs(ub) * REL_MARGIN + ABS_MARGIN
 
     @torch.no_grad()
     def forward(self, hidden_states):
@@ -108,17 +246,45 @@ class TwoStageCPUHead(nn.Module):
         if self.after_d2h is not None:
             self.after_d2h()
         t1 = time.perf_counter()
-        approx, idx, (mx, _, s_tail) = self.scout(h16, self.topk, self.out16)   # Stage A + top-K + fp16 copy
+        row_start = 0
+        if self.early_rows > 0:                               # split hook: early argmax guess, then the rest
+            self.last_guess = self.guess(h16, self.early_rows)
+            if self.on_guess is not None:
+                self.on_guess(self.last_guess)
+            row_start = self.early_rows
+        levels = self.levels
+        _, idx, (gm, _, tail, ub) = self.scout(h16, levels[0], self.out16, row_start)
         t3 = time.perf_counter()
-        exact = F.linear(h16, self.weight.index_select(0, idx))[0]   # bit-identical to the FP16 head's rows
-        # tail mass: softmax (T = 1) share of the rows not re-scored (s_tail from the kernel; K-element ops here)
-        s_k = (exact.double() - mx).exp_().sum().item()
-        self.last_tail = s_tail / (s_tail + s_k)
-        fallback = self.guard is not None and self.last_tail > self.guard
-        if fallback:
-            self.out16.copy_(F.linear(h16, self.weight)[0])   # full FP16 head
+        rows = idx
+        ids = self.perm[rows]
+        exact = F.linear(h16, self.weight.index_select(0, ids))[0]   # bit-identical to the FP16 head's rows
+        frac = self._tail(exact, gm, tail)
+        force_full = self.guard is not None and self.guard < 0
+        level, full = 0, force_full
+        while not full and not self._certified(exact, ids, ub, frac):
+            level += 1
+            if level >= len(levels) or levels[level] >= self.weight.shape[0]:
+                full = True
+                break
+            kk = levels[level]
+            top = torch.empty(kk, dtype=torch.long)
+            ub = self.ext.select_topk(self.key, kk, top, self.threads)
+            self._mark[rows] = True
+            extra = top[~self._mark[top]]
+            self._mark[rows] = False
+            if extra.numel():
+                if self.spec["k"] == 0:
+                    tail = max(tail - self.ext.expsum_t(self.approx[extra].contiguous(), gm, self.spec["inv_t"]), 0.0)
+                eids = self.perm[extra]
+                exact = torch.cat([exact, F.linear(h16, self.weight.index_select(0, eids))[0]])
+                rows, ids = torch.cat([rows, extra]), torch.cat([ids, eids])
+                frac = self._tail(exact, gm, tail)
+        if full:
+            level = len(levels)
+            self.out16.copy_(F.linear(h16, self.weight)[0])   # full FP16 head (bit-identical)
         else:
-            self.out16.index_copy_(0, idx, exact)
+            self.out16.index_copy_(0, ids, exact)
+        self.last_tail, self.last_level, self.last_ub = frac, level, ub
         t4 = time.perf_counter()
         if dev.type == "cuda":
             out = torch.empty(self.out16.shape, dtype=torch.float16, device=dev)
@@ -129,20 +295,32 @@ class TwoStageCPUHead(nn.Module):
             out = self.out16.clone()
         st = self.stats
         st["calls"] += 1
-        st["fallbacks"] += int(fallback)
+        st["fallbacks"] += int(full)
+        name = "full" if full else str(levels[level])
+        st["levels"][name] = st["levels"].get(name, 0) + 1
         st["d2h_ms"] += (t1 - t0) * 1e3
         st["scout_ms"] += (t3 - t1) * 1e3
         st["rescore_ms"] += (t4 - t3) * 1e3
         st["total_ms"] += (time.perf_counter() - t0) * 1e3
         return out.view(*lead, -1)
 
+    COUNTS = ("calls", "fallbacks", "levels")
+
     def reset_stats(self):
-        for k in self.stats:
-            self.stats[k] = 0 if k in ("calls", "fallbacks") else 0.0
+        self.stats = {"calls": 0, "fallbacks": 0, "levels": {},
+                      "d2h_ms": 0.0, "scout_ms": 0.0, "rescore_ms": 0.0, "total_ms": 0.0}
 
     def mean_stats(self):
         n = max(self.stats["calls"], 1)
-        return {k: (v / n if k not in ("calls", "fallbacks") else v) for k, v in self.stats.items()}
+        return {k: (v / n if k not in self.COUNTS else v) for k, v in self.stats.items()}
+
+    @property
+    def levels(self):
+        """Re-scored row counts tried in order: topk, then the larger ladder sizes (then the full FP16 head)."""
+        return (self.topk,) + tuple(k for k in self._ladder if k > self.topk)
+
+    def level_names(self):
+        return [str(k) for k in self.levels] + ["full"]
 
     def ram_bytes(self):
-        return self.weight.numel() * 2 + self.q.numel() + self.scale.numel() * 4
+        return self.weight.numel() * 2 + self.q.numel() + self.scale.numel() * 4 + self.beta.numel() * 4

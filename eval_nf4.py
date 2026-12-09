@@ -52,6 +52,8 @@ def generate_reply(prompt_text, max_new_tokens=160, temperature=0.7, top_p=0.9, 
         max_new_tokens = min(max_new_tokens, decoder.capacity - len(generated))
     t0 = time.perf_counter()
     stream = TokenTextStream(tokenizer)          # emits whole characters only (multi-token UTF-8 sequences)
+    if hasattr(model.lm_head, "set_sampling"):   # full-vocabulary softmax (no top-k): the head's mass guard at T
+        model.lm_head.set_sampling(temperature=temperature, top_k=0, top_p=top_p, repetition_penalty=rep_penalty)
 
     with torch.no_grad():
         logits = decoder.prefill(input_ids)
@@ -62,7 +64,7 @@ def generate_reply(prompt_text, max_new_tokens=160, temperature=0.7, top_p=0.9, 
             apply_repetition_penalty_(logits, seen, rep_penalty)
 
             probs = torch.softmax(logits / temperature, dim=-1)
-            sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+            sorted_probs, sorted_idx = torch.sort(probs, descending=True, stable=True)   # ties: lowest id first
             cum_probs = torch.cumsum(sorted_probs, dim=-1)
             mask = cum_probs - sorted_probs > top_p
             sorted_probs[mask] = 0.0
@@ -104,7 +106,8 @@ print(f"Peak VRAM: {torch.cuda.max_memory_allocated() / (1024**3):.2f} GB alloca
 if hasattr(model.lm_head, "mean_stats"):
     st = model.lm_head.mean_stats()
     print(f"lm_head per call: {st['total_ms']:.2f} ms (GPU wait + D2H {st['d2h_ms']:.2f}, INT8 scout + top-K "
-          f"{st['scout_ms']:.2f}, FP16 re-score {st['rescore_ms']:.2f}) over {st['calls']} calls, {st['fallbacks']} full-FP16 fallbacks")
+          f"{st['scout_ms']:.2f}, FP16 re-score {st['rescore_ms']:.2f}) over {st['calls']} calls, "
+          f"{model.lm_head.mode_name()}, rows re-scored {st['levels']} ({st['fallbacks']} full-FP16 fallbacks)")
 try:
     import psutil
     mi = psutil.Process().memory_info()
