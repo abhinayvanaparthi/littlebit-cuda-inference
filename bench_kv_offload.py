@@ -10,6 +10,8 @@ bench_kv_offload.py - gates for the pinned-RAM Q8 KV cache (run_qwen3_nf4.py --k
                 steps after the prompt), torch peaks, Windows per-process counters sampled during the run.
                 Pinned RAM is counted by WDDM as Shared Usage, so spill = shared growth above the level measured right
                 after the decoder (and its pinned cache) was built.
+                --sampler greedy|t0.6|t0.7 picks the decode loop's sampler (t0.x = the server sampler, seeded, top-k 20);
+                --overlap-rows N / --no-overlap set the head / GPU overlap (the row prints the overlap hit rate).
 --phase niah    single needle, 5 depths (0 / 25 / 50 / 75 / 100 %) in a ~15,000-token wikitext-test haystack.
 
 Run:  .\\run_with_msvc.bat bench_kv_offload.py --phase ref|parity|speed|niah   -> logs/bench_kv_offload_<phase>.{log,json}
@@ -41,10 +43,44 @@ def gate_prompts(tok):
     return {"chat512": data["heldout"][chat:chat + 1].clone(), "wiki2048": ids2k}
 
 
+OVERLAP_ROWS = None                                          # head / GPU overlap (None: the decoder default)
+
+
 def make_decoder(model, cache_len, offload, mode="graph"):
     if offload in (None, "head"):                            # pre-offload code (ref phase / speed baseline)
-        return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8")
-    return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", kv_offload=offload)
+        return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", overlap_rows=OVERLAP_ROWS)
+    return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", kv_offload=offload, overlap_rows=OVERLAP_ROWS)
+
+
+SAMPLERS = {"t0.6": dict(temperature=0.6, top_p=0.95, top_k=20, repetition_penalty=1.05),
+            "t0.7": dict(temperature=0.7, top_p=0.8, top_k=20, repetition_penalty=1.05)}
+
+
+class DecodeSampler:
+    """Speed phase decode loop sampler: greedy argmax, or the server sampler (seeded) for a SAMPLERS preset."""
+
+    def __init__(self, name, head, vocab, ids, seed=1234):
+        self.name = name
+        if name == "greedy":
+            return
+        from types import SimpleNamespace
+        from server_littlebit import sample
+        self.sample, self.p = sample, SimpleNamespace(**SAMPLERS[name])
+        self.seen_cpu = torch.zeros(vocab, dtype=torch.bool)
+        self.seen_cpu[ids[0]] = True
+        self.seen = self.seen_cpu.view(1, -1).cuda()
+        self.gen = torch.Generator(device="cuda")
+        self.gen.manual_seed(seed)
+        if hasattr(head, "set_sampling"):
+            head.set_sampling(**SAMPLERS[name], seen=self.seen_cpu)
+
+    def __call__(self, logits):
+        if self.name == "greedy":
+            return int(logits.argmax(-1))
+        t = self.sample(logits, self.seen, self.p, self.gen)
+        self.seen[0, t] = True
+        self.seen_cpu[t] = True
+        return t
 
 
 @torch.no_grad()
@@ -187,26 +223,32 @@ def phase_speed(args, model, tok, res):
             logits = dec.prefill(ids)
             torch.cuda.synchronize()
             t_pre = time.perf_counter() - t0
-            t = int(logits.argmax(-1))
-            dec.step(t)                                         # first step (graph memcpy resize, warm caches)
-            torch.cuda.synchronize()
             head = model.lm_head
+            pick = DecodeSampler(args.sampler, head, logits.shape[-1], ids)
+            t = pick(logits)
+            logits = dec.step(t)                                # first step (graph memcpy resize, warm caches)
+            torch.cuda.synchronize()
             if hasattr(head, "reset_stats"):
                 head.reset_stats()
             smp.smi_on = False
             time.sleep(0.5)
+            dec.reset_spec_stats()
             t0 = time.perf_counter()
             for _ in range(STEPS - 1):
-                t = int(dec.step(t).argmax(-1))
+                t = pick(logits)
+                logits = dec.step(t)
             torch.cuda.synchronize()
             t_dec = time.perf_counter() - t0
             smp.smi_on = True
             hs = head.mean_stats() if hasattr(head, "mean_stats") else {}
+            sp = dict(dec.spec_stats)
+            hit = f"{sp['hits']}/{sp['hits'] + sp['misses']}" if sp["launched"] else "off"
             max_d, max_s, ns = smp.disarm()
             row = {"prefill_tok_s": round(n / t_pre, 1), "prefill_s": round(t_pre, 2),
                    "decode_tok_s": round((STEPS - 1) / t_dec, 2), "decode_ms": round(t_dec / (STEPS - 1) * 1e3, 2),
                    "head_ms": round(hs.get("total_ms", 0.0), 2), "head_fallbacks": hs.get("fallbacks"),
-                   "head_levels": hs.get("levels"),
+                   "head_levels": hs.get("levels"), "sampler": args.sampler, "overlap_rows": dec.overlap_rows,
+                   "overlap_hits": hit, "spec": sp,
                    "max_dedicated_mib": max_d, "max_nvidia_smi_mib": smp.max_smi,
                    "max_shared_mib": max_s, "base_shared_mib": base.get("shared_mib"),
                    "spill_mib": round(max_s - base.get("shared_mib", 0.0), 1), "samples": ns,
@@ -215,7 +257,8 @@ def phase_speed(args, model, tok, res):
             out.setdefault(offload, {})[str(n)] = row
             print(f"[speed] {offload:<6} {n:>6} tok: prefill {row['prefill_tok_s']:7.1f} tok/s ({t_pre:6.1f} s) | decode "
                   f"{row['decode_tok_s']:5.2f} tok/s ({row['decode_ms']:.1f} ms: head {row['head_ms']:.1f}, "
-                  f"{row['head_fallbacks']} FP16 fallbacks, rows {row['head_levels']}) | max dedicated {max_d:7.1f} MiB (nvidia-smi "
+                  f"{row['head_fallbacks']} FP16 fallbacks, rows {row['head_levels']}; overlap hits {hit}) | "
+                  f"max dedicated {max_d:7.1f} MiB (nvidia-smi "
                   f"{smp.max_smi:.0f}) | shared {max_s:.1f} "
                   f"(spill {row['spill_mib']:+.1f}) | torch peak {row['torch_peak_alloc_mib']} / "
                   f"{row['torch_peak_reserved_mib']} MiB")
@@ -262,15 +305,23 @@ def main():
     ap.add_argument("--head-sampler", choices=["greedy", "legacy"], default="greedy",
                     help="speed phase: tell the certified lm_head that decoding is greedy (default), or keep the "
                          "default mass guard at T = 1 (legacy, the behaviour before the certified head)")
+    ap.add_argument("--sampler", choices=["greedy"] + list(SAMPLERS), default="greedy",
+                    help="speed phase decode loop: greedy argmax, or the server sampler (seeded) at T 0.6 / 0.7 with "
+                         "top-k 20 (the head is told; overrides --head-sampler)")
+    ap.add_argument("--overlap-rows", type=int, default=None, help="head / GPU overlap rows (default: decoder default)")
+    ap.add_argument("--no-overlap", action="store_true", help="head / GPU overlap off")
     ap.add_argument("--tag", default="", help="suffix of the log / json names")
     args = ap.parse_args()
+    global OVERLAP_ROWS
+    OVERLAP_ROWS = 0 if args.no_overlap else args.overlap_rows
     os.makedirs("logs", exist_ok=True)
     name = f"logs/bench_kv_offload_{args.phase}{'_' + args.tag if args.tag else ''}"
     sys.stdout = Tee(f"{name}.log")
     args.json = f"{name}.json"
     res = {"args": {k: v for k, v in vars(args).items() if k != "json"}}
     model, tok = load_nf4_model(verbose=False)
-    if args.phase == "speed" and args.head_sampler == "greedy" and hasattr(model.lm_head, "set_sampling"):
+    if (args.phase == "speed" and args.head_sampler == "greedy" and args.sampler == "greedy"
+            and hasattr(model.lm_head, "set_sampling")):
         model.lm_head.set_sampling(temperature=0)               # every step below picks the argmax
     {"ref": phase_ref, "parity": phase_parity, "speed": phase_speed, "niah": phase_niah}[args.phase](args, model, tok, res)
     json.dump(res, open(args.json, "w"), indent=1)

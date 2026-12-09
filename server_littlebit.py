@@ -69,8 +69,8 @@ class Stage4Backend:
     label = "Qwen3-8B Stage 4 (Hadamard + NF4 G128)"
     reuse = True                                   # NF4Decoder.prefill(start=...) continues a cached prefix
 
-    def __init__(self, checkpoint_dir, max_cache_len=None, kv_offload=None):
-        self.ckpt, self.req_len, self.kv_offload = checkpoint_dir, max_cache_len, kv_offload
+    def __init__(self, checkpoint_dir, max_cache_len=None, kv_offload=None, overlap_rows=None):
+        self.ckpt, self.req_len, self.kv_offload, self.overlap_rows = checkpoint_dir, max_cache_len, kv_offload, overlap_rows
 
     @staticmethod
     def available(checkpoint_dir):
@@ -80,18 +80,30 @@ class Stage4Backend:
         from run_qwen3_nf4 import build_decoder, load_nf4_model
         self.model, self.tokenizer = load_nf4_model(self.ckpt)
         self.decoder = build_decoder(self.model, self.req_len, cuda_graph=True, kv_dtype="q8",
-                                     kv_offload=self.kv_offload)
+                                     kv_offload=self.kv_offload, overlap_rows=self.overlap_rows)
         self.capacity = self.decoder.capacity
         self.decoder.prefill(torch.arange(1000, 1040).view(1, -1))       # warm-up: tensor-core prefill path
         where = (f"pinned RAM {self.decoder.host_bytes / MIB:,.0f} MiB" if self.decoder.offload else "on the GPU")
         self.detail = (f"Q8 KV cache {self.capacity} ({where}) · tensor-core prefill · CUDA-graph decode · "
-                       f"certified CPU lm_head")
+                       f"certified CPU lm_head" + (" overlapped with the GPU" if self.decoder.overlap_rows > 0 else ""))
 
     def prefill(self, ids, start=0):
         return self.decoder.prefill(torch.tensor([ids]), start=start)
 
     def step(self, token_id):
         return self.decoder.step(token_id)
+
+    def end_turn(self):
+        """Generation ended (stop token / max tokens / cancel): drop the step speculatively launched on the head's
+        early guess; it never entered the committed sequence (decoder.seq_len)."""
+        self.decoder.drop_speculation()
+
+    @property
+    def kv_tokens(self):
+        return self.decoder.seq_len
+
+    def spec_stats(self):
+        return dict(self.decoder.spec_stats)
 
     @property
     def vocab_size(self):
@@ -112,7 +124,8 @@ class Stage4Backend:
 
 def make_backend(name, args):
     if name == "stage4":
-        return Stage4Backend(args.checkpoint_dir, args.max_cache_len, args.kv_offload)
+        return Stage4Backend(args.checkpoint_dir, args.max_cache_len, args.kv_offload,
+                             0 if getattr(args, "no_overlap", False) else getattr(args, "overlap_rows", None))
     from littlebit_legacy import LittleBitBackend
     return LittleBitBackend()
 
@@ -218,6 +231,8 @@ class Engine:
         seen = torch.zeros(1, logits.shape[-1], dtype=torch.bool, device=logits.device)
         for _ in range(4):
             logits = b.step(sample(logits, seen, warm, gen))
+        if hasattr(b, "end_turn"):
+            b.end_turn()
         torch.cuda.synchronize()
         self.backend, self.cached = b, []
         self.load_s = time.perf_counter() - t0
@@ -232,6 +247,7 @@ class Engine:
                 "backend": b.name if b else None, "label": b.label if b else None,
                 "detail": b.detail if b else None, "capacity": b.capacity if b else None,
                 "prefix_reuse": bool(b and b.reuse), "cached_tokens": len(self.cached),
+                "kv_tokens": getattr(b, "kv_tokens", None) if b else None,
                 "vram_allocated_mib": round(torch.cuda.memory_allocated() / MIB),
                 "vram_device_used_mib": used, "vram_total_mib": total,
                 "backends": backend_choices(self.args)}
@@ -312,6 +328,7 @@ class Engine:
 
         n = steps = 0
         finish = "length"
+        spec0 = b.spec_stats() if hasattr(b, "spec_stats") else None
         t_dec = last = time.perf_counter()
         while True:
             if cancel.is_set():
@@ -340,15 +357,22 @@ class Engine:
                 last = time.perf_counter()
                 emit(stats())
         out(stream.flush())
+        if hasattr(b, "end_turn"):
+            b.end_turn()                                 # no speculative token stays behind
         torch.cuda.synchronize()
         done = stats(final=True)
         answer, reasoning = "".join(parts["answer"]), "".join(parts["think"])
         done.update(finish_reason=finish, answer=answer.lstrip("\n"), reasoning=reasoning.strip("\n"),
                     prefill_ms=round(prefill_s * 1000, 1))
         emit(done)
+        ov = ""
+        if spec0 is not None:
+            s1 = b.spec_stats()
+            hits, miss = s1["hits"] - spec0["hits"], s1["misses"] - spec0["misses"]
+            ov = f" | overlap hits {hits}/{hits + miss}"
         print(f"[chat] {b.name} | prompt {len(ids)} tok (reused {start}, prefilled {len(ids) - start} in "
               f"{prefill_s * 1000:.0f} ms) | {n} tok at {done['decode_tok_s']} tok/s | {finish} | context "
-              f"{len(self.cached)}/{cap} | dropped {dropped} msgs | peak {done['vram_peak_mib']} MiB", flush=True)
+              f"{len(self.cached)}/{cap} | dropped {dropped} msgs | peak {done['vram_peak_mib']} MiB{ov}", flush=True)
 
 
 ARGS = None
@@ -467,6 +491,10 @@ def main():
                     help="Stage 4 context, multiple of 64, <= 32768 (default 16384 with --kv-offload pinned, 2560 with none)")
     ap.add_argument("--kv-offload", choices=["pinned", "none"], default=None,
                     help="Q8 KV cache in pinned host RAM streamed per layer (default) or all on the GPU")
+    ap.add_argument("--overlap-rows", type=int, default=16384,
+                    help="head / GPU overlap: next decode step launched on the argmax of the first N frequency-ordered "
+                         "scout rows (bit-identical; default 16384)")
+    ap.add_argument("--no-overlap", action="store_true", help="no head / GPU overlap (A/B)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ARGS = ap.parse_args()

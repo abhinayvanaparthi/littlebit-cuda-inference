@@ -16,13 +16,21 @@ run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=1
     --max-ctx default 16384, up to 32768); the GPU keeps a 2-slot pool (65 MiB at 16384) that a copy stream fills one
     layer ahead of the compute. Bit-identical to --kv-offload none (all layers on the GPU, default 2560 tokens).
     --no-cuda-graph falls back to the eager DynamicCache loop.
+  * Head / GPU overlap (--overlap-rows 16384 default, --no-overlap = A/B): the CPU head scores the first 16,384
+    frequency-ordered scout rows (~1.9 ms), launches the next decode step on their argmax and finishes the certified
+    head while the GPU runs. The caller's next step(token) reuses that launch when the token matches, otherwise the
+    step is replayed with the actual token (same slot, rewritten in the GPU slot and the pinned host block). The
+    speculative slot is never counted in seq_len, so outputs, RNG use and the KV cache are bit-identical to
+    --no-overlap; a rolling guard pauses the overlap when the guesses keep missing.
   * Loads partial checkpoints (e.g. the 2-layer smoke checkpoint) by reading num_layers_quantized.
 
 Run:  .\\run_with_msvc.bat run_qwen3_nf4.py --prompt "..." --max-new-tokens 64 [--max-ctx 16384] [--kv-offload pinned|none]
                                      [--kv-fp16] [--no-cuda-graph] [--fp16-head] [--head-topk 512] [--head-guard 0.01]
+                                     [--overlap-rows 16384 | --no-overlap]
 """
 
 import argparse
+import collections
 import json
 import os
 import time
@@ -58,6 +66,9 @@ DEFAULT_MAX_CACHE_LEN_FP16 = 1024
 DEFAULT_KV_OFFLOAD = "pinned"
 DEFAULT_MAX_CTX_PINNED = 16384
 MAX_CTX_LIMIT = 32768                       # decode-attention kernel: <= 512 pieces of 64 keys
+# Head / GPU overlap (graph mode + TwoStageCPUHead): the CPU scores the first OVERLAP_ROWS frequency-ordered scout
+# rows, launches the next decode step on their argmax and finishes the head while the GPU runs (PROJECT_HANDOFF §4j).
+DEFAULT_OVERLAP_ROWS = 16384               # vs 8192: +1-2.6 tok/s on 300-token chat / code (hit rate +4-7 points)
 
 
 def default_cache_len(kv_dtype, kv_offload="none"):
@@ -222,8 +233,19 @@ class NF4Decoder:
     Q8_SCORE_BUDGET = 1 << 21               # fp32 scores per (kv head, query block) of the Q8 cache prefill (8 MiB)
     Q8_PER_HEAD_FROM = 1024                 # Q8 prefill attention per kv head once a chunk attends to > 1024 slots
 
-    def __init__(self, model, max_cache_len=None, mode="graph", kv_dtype=DEFAULT_KV_DTYPE, kv_offload=None):
+    SPEC_WINDOW, SPEC_MIN_HIT, SPEC_PAUSE = 32, 0.4, 64   # overlap guard: hit rate over the last 32 guesses < 40 %
+                                                          # -> plain steps for 64 tokens (doubling up to 1024 while
+                                                          # the probes keep failing), then probe again
+
+    def __init__(self, model, max_cache_len=None, mode="graph", kv_dtype=DEFAULT_KV_DTYPE, kv_offload=None,
+                 overlap_rows=None):
         assert mode in ("graph", "static", "dynamic"), mode
+        # head / GPU overlap: 0 = off (--no-overlap); only the graph path with a TwoStageCPUHead speculates
+        self.overlap_rows = DEFAULT_OVERLAP_ROWS if overlap_rows is None else int(overlap_rows)
+        self._spec = None                     # (slot, token) of the step launched on the head's early guess
+        self._spec_hist = collections.deque(maxlen=self.SPEC_WINDOW)
+        self._spec_pause = self._spec_fails = 0
+        self.reset_spec_stats()
         assert kv_dtype in ("q8", "fp16"), kv_dtype
         if kv_offload is None:
             kv_offload = DEFAULT_KV_OFFLOAD if (kv_dtype == "q8" and mode != "dynamic") else "none"
@@ -289,7 +311,8 @@ class NF4Decoder:
             self.v = [torch.zeros(shape, **kw) for _ in range(n_layers)]
             self.kv_bytes = 2 * sum(t.nbytes for t in self.k)
         self.inp = torch.zeros(1, 1, cfg.hidden_size, **kw)
-        self.out = torch.zeros(1, 1, cfg.hidden_size, **kw)
+        self.gout = torch.zeros(1, 1, cfg.hidden_size, **kw)    # written by the decode graph / body
+        self.out = torch.zeros(1, 1, cfg.hidden_size, **kw)     # hidden state of the last committed step
         self.pos = torch.zeros(1, dtype=torch.long, device=CUDA_DEVICE)
         self.pos_ids = self.pos.view(1, 1)
         self.slots = torch.arange(max_cache_len, device=CUDA_DEVICE)
@@ -420,7 +443,7 @@ class NF4Decoder:
             h = residual + a.o_proj(o.reshape(1, 1, -1))
             residual = h
             h = residual + layer.mlp(layer.post_attention_layernorm(h))
-        self.out.copy_(m.norm(h))
+        self.gout.copy_(m.norm(h))
         if self.offload:
             self._join_fetch()
 
@@ -498,6 +521,7 @@ class NF4Decoder:
         m = self.model.model
         t_total = ids.shape[1]
         outs = []
+        self.drop_speculation()                # a pending speculative step's slot is overwritten / never committed
         if self.offload:                       # the chunks below reuse the pool as 2 max_cache_len slots
             self._pref, self._res_plan, self._res_valid = None, None, 0
         for s in range(start, t_total, self.PREFILL_CHUNK):
@@ -596,39 +620,112 @@ class NF4Decoder:
         p = self.seq_len
         if p >= self.max_cache_len:
             raise RuntimeError(f"static KV cache full ({self.max_cache_len} tokens); raise --max-cache-len")
-        self.inp.copy_(self._embed(ids))
+        tok = int(token_id)
+        spec, self._spec = self._spec, None
+        if spec is not None:
+            hit = spec == (p, tok)
+            self._spec_hist.append(hit)
+            self.spec_stats["hits" if hit else "misses"] += 1
+            if not hit:
+                self._unwind(spec[0])           # the guessed token's step ran at slot p: redo it with `tok`
+        if spec is None or not hit:
+            self._launch(p, tok)
+        self.seq_len = p + 1
+        return self._logits(p)
+
+    # --- head / GPU overlap ---
+    def reset_spec_stats(self):
+        self.spec_stats = {"launched": 0, "hits": 0, "misses": 0, "dropped": 0, "paused_steps": 0}
+
+    def _launch(self, p, tok):
+        """Queue the decode step of token `tok` at slot p (writes slot p of every layer, self.out = its hidden)."""
+        self.inp.copy_(self._embed(torch.tensor([[tok]])))
         self.pos.fill_(p)
-        head = self.model.lm_head
-        prefetch = self.offload and self.mode == "graph"
         if self.mode != "graph":
             self._body(fetch_tokens=p)
-        else:
-            if prefetch:
-                if self._pref != p:             # first step after a prefill (or seq_len moved): not queued yet
-                    self._prefetch_next(p)
-                torch.cuda.current_stream().wait_event(self.ev_pref)
-                self._apply_plan(p, self._pref_plan)
-            self.graph.replay()
-        self.seq_len = p + 1
-        if not prefetch:
-            return head(self.out)[:, -1, :]
-        self._pref = None                       # the replay reused the rotating slots
-        self._res_valid = p + 1                 # resident layers now hold slots 0..p
-        nxt = (lambda: self._prefetch_next(p + 1)) if p + 1 < self.max_cache_len else (lambda: None)
-        if not (self.overlap_prefetch and hasattr(head, "after_d2h")):   # FP16 / CUDA head: prefetch after it
+            return
+        if self.offload:
+            if self._pref != p:                 # first step after a prefill (or a miss): not queued yet
+                self._prefetch_next(p)
+            torch.cuda.current_stream().wait_event(self.ev_pref)
+            self._apply_plan(p, self._pref_plan)
+        self.graph.replay()
+        if self.offload:
+            self._pref = None                   # the replay reused the rotating slots
+            self._res_valid = p + 1             # resident layers now hold slots 0..p
+
+    def _unwind(self, q):
+        """A speculative step wrote slot q: slots 0..q-1 of the resident layers are intact (only slot q changed), the
+        rotating slots are not. The slot itself is rewritten by the next step / prefill and is never committed."""
+        if self.offload:
+            self._pref = None
+            if self._res_valid > q:
+                self._res_valid = q
+
+    def drop_speculation(self):
+        """Forget a pending speculative step (generation ended: EOS / stop / max tokens, or a new prefill)."""
+        if self._spec is not None:
+            self._unwind(self._spec[0])
+            self._spec = None
+            self.spec_stats["dropped"] += 1
+
+    def _spec_on(self):
+        """Overlap guard: pause speculation for SPEC_PAUSE steps when the recent hit rate is below SPEC_MIN_HIT."""
+        if self._spec_pause > 0:
+            self._spec_pause -= 1
+            self.spec_stats["paused_steps"] += 1
+            if self._spec_pause == 0:
+                self._spec_hist.clear()         # probe again with a fresh window
+            return False
+        h = self._spec_hist
+        if len(h) == h.maxlen:
+            if sum(h) < self.SPEC_MIN_HIT * len(h):        # pause; doubles after each failed probe (64 .. 1024)
+                self._spec_pause = self.SPEC_PAUSE << min(self._spec_fails, 4)
+                self._spec_fails += 1
+                self.spec_stats["paused_steps"] += 1
+                return False
+            self._spec_fails = 0
+        return True
+
+    def _speculate(self, q, guess):
+        """Split hook of the CPU head (runs while it scores the remaining rows): the next step on the early guess."""
+        self._launch(q, guess)
+        self._spec = (q, guess)
+        self.spec_stats["launched"] += 1
+
+    def _logits(self, p):
+        """lm_head of the hidden state of slot p (self.out); queues the next step's KV prefetch (offload) and, when the
+        overlap is on, the next step itself on the head's early guess."""
+        self.out.copy_(self.gout)               # snapshot: a speculative replay overwrites gout
+        head = self.model.lm_head
+        prefetch = self.offload and self.mode == "graph"
+        more = p + 1 < self.max_cache_len
+        nxt = (lambda: self._prefetch_next(p + 1)) if (prefetch and more) else None
+        if not hasattr(head, "after_d2h"):      # FP16 / CUDA head: prefetch after it
+            logits = head(self.out)[:, -1, :]
+            if nxt is not None:
+                nxt()
+            return logits
+        spec = (self.mode == "graph" and more and self.overlap_rows > 0 and hasattr(head, "early_rows")
+                and self._spec_on())
+        if nxt is not None and not self.overlap_prefetch and not spec:
             logits = head(self.out)[:, -1, :]
             nxt()
             return logits
-        head.after_d2h = nxt                    # TwoStageCPUHead: queue it while the CPU computes the logits
+        head.after_d2h = nxt                    # queue the copies while the CPU computes the logits
+        if spec:
+            head.early_rows, head.on_guess = self.overlap_rows, (lambda g: self._speculate(p + 1, g))
         try:
             return head(self.out)[:, -1, :]
         finally:
-            head.after_d2h = None
+            head.after_d2h, head.early_rows, head.on_guess = None, 0, None
 
     def free(self):
         torch.cuda.synchronize()
+        self._spec = None
         self.graph = None
-        for name in ("k", "v", "kv", "kv_slot", "kv_pool", "kv_ptr", "kv_host", "kmu", "inp", "out", "cache", "attn_ws"):
+        for name in ("k", "v", "kv", "kv_slot", "kv_pool", "kv_ptr", "kv_host", "kmu", "inp", "out", "gout", "cache",
+                     "attn_ws"):
             if hasattr(self, name):
                 setattr(self, name, None)
         torch.cuda.synchronize()
@@ -636,16 +733,17 @@ class NF4Decoder:
 
 
 def build_decoder(model, max_cache_len=None, cuda_graph=True, verbose=True, kv_dtype=DEFAULT_KV_DTYPE,
-                  kv_offload=None):
+                  kv_offload=None, overlap_rows=None):
     dec = NF4Decoder(model, max_cache_len, "graph" if cuda_graph else "dynamic", kv_dtype=kv_dtype,
-                     kv_offload=kv_offload if cuda_graph else "none")
+                     kv_offload=kv_offload if cuda_graph else "none", overlap_rows=overlap_rows)
     if verbose:
         if cuda_graph:
             where = (f"pinned RAM {dec.host_bytes / 1024 ** 2:.0f} MiB + 2 GPU layer slots "
                      f"{dec.kv_bytes / 1024 ** 2:.0f} MiB" if dec.offload else f"{dec.kv_bytes / 1024 ** 2:.0f} MiB")
             print(f"[decode] CUDA graph: static {'INT8 (Q8)' if dec.q8 else 'FP16'} KV cache {dec.max_cache_len} tokens "
                   f"({where}), "
-                  f"captured in {dec.capture_s:.1f}s; "
+                  f"captured in {dec.capture_s:.1f}s; head/GPU overlap "
+                  f"{f'{dec.overlap_rows} rows' if dec.overlap_rows > 0 else 'off'}; "
                   f"VRAM allocated {torch.cuda.memory_allocated() / 1024 ** 3:.2f} GiB, "
                   f"reserved {torch.cuda.memory_reserved() / 1024 ** 3:.2f} GiB")
         else:
@@ -663,13 +761,21 @@ def add_kv_args(ap):
                     help=f"Q8 cache in pinned host RAM, streamed one layer ahead (pinned) or all on the GPU (none); "
                          f"default {DEFAULT_KV_OFFLOAD} (none with --kv-fp16)")
     ap.add_argument("--kv-fp16", action="store_true", help="FP16 static KV cache instead of INT8 (Q8), all on the GPU")
+    ap.add_argument("--overlap-rows", type=int, default=DEFAULT_OVERLAP_ROWS,
+                    help=f"head / GPU overlap: launch the next decode step on the argmax of the first N frequency-ordered "
+                         f"scout rows while the CPU finishes the head (default {DEFAULT_OVERLAP_ROWS}; bit-identical)")
+    ap.add_argument("--no-overlap", action="store_true", help="no head / GPU overlap (A/B)")
 
 
 def kv_kwargs(args):
     if args.kv_fp16:
         assert args.kv_offload in (None, "none"), "--kv-fp16 has no pinned-RAM mode"
-        return {"kv_dtype": "fp16", "kv_offload": "none"}
-    return {"kv_dtype": "q8", "kv_offload": args.kv_offload}
+        return {"kv_dtype": "fp16", "kv_offload": "none", "overlap_rows": overlap_rows(args)}
+    return {"kv_dtype": "q8", "kv_offload": args.kv_offload, "overlap_rows": overlap_rows(args)}
+
+
+def overlap_rows(args):
+    return 0 if getattr(args, "no_overlap", False) else getattr(args, "overlap_rows", DEFAULT_OVERLAP_ROWS)
 
 
 def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization compresses large language models by",

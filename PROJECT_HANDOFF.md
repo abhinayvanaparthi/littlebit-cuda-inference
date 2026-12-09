@@ -674,7 +674,72 @@ decode path are untouched.
 - **#2: overlap the head with the GPU.** Use the split hook with N ≈ 8K–16K: launch the next graph step on the guessed
   token (90–94 % greedy hit rate) while the CPU finishes the remaining rows and certifies, and discard it on a miss.
   The head's ~18 ms then mostly hides under the ~25–35 ms GPU step. For sampling (75–85 % hit rates), guess the
-  sampled token from the first N rows with the same seed and an adaptive guard.
+  sampled token from the first N rows with the same seed and an adaptive guard. → done in §4j.
+
+## 4j. Milestone 2 — bit-exact CPU head / GPU graph overlap (2026-12-10)
+Hide the ~18 ms CPU head under the next GPU step. Weights, the Q8 KV format and the graph itself are unchanged.
+
+### Design (`run_qwen3_nf4.py` `NF4Decoder.step` / `_logits` / `_speculate` / `_unwind`)
+- `step(tok)` commits token `tok` at slot p and returns its logits. In `_logits(p)` the head runs with the split hook
+  (`early_rows = overlap_rows`). After the D2H it queues the next step's KV prefetch (`after_d2h`), scores scout rows
+  [0, N) (~1.9 ms at N = 16,384) and calls `on_guess(g)`. The decoder then launches the step for `g` at slot p + 1
+  (embed, pointer table / memcpy nodes, graph replay) and records `_spec = (p + 1, g)`. Meanwhile the CPU scores the
+  remaining rows, certifies and returns the logits; the caller samples as before.
+- Next `step(tok)`: if `(seq_len, tok) == _spec` (**hit**), the graph already ran: only the head runs. **Miss**:
+  `_unwind`. The speculative replay wrote only slot p + 1 (GPU slot + pinned mirror), so the resident layers still hold
+  slots 0..p (`_res_valid = p + 1`), and the rotating slots are re-fetched. The step is replayed with `tok` and
+  overwrites that slot in both places. The CUDA stream orders everything; the copy stream waits on it.
+- `seq_len` never counts the speculative slot. `drop_speculation()` (also called by every prefill) forgets it after
+  EOS / stop / max tokens / cancel. The server calls it in `end_turn()`.
+- The sampler, its RNG and `seen` are untouched (caller code). Its GPU ops simply queue behind the speculative replay,
+  which the next head needs anyway.
+- The graph writes a private `gout`; `dec.out` is a snapshot of the committed step taken before any speculative
+  launch (`bench_nf4_kv.py` reads it).
+- **Rolling guard**: hit rate over the last 32 guesses < 40 % → plain steps for 64 tokens (doubling up to 1,024 while
+  probes keep failing). This triggers only on teacher-forced loops.
+- N = 8,192 vs 16,384: within noise on speed (64-step wikitext: 8K +0.2–1.1 tok/s; 300-token chat / code: 16K
+  +1–2.6 tok/s in one run, equal in the rerun). **16,384 locked** for its higher hit rate (greedy 92 % vs 85 % on
+  chat / code).
+- Flags: `--overlap-rows N` / `--no-overlap` on `run_qwen3_nf4.py`, `eval_nf4.py` (via `add_kv_args`) and
+  `server_littlebit.py`.
+
+### Gates
+1. **Bit-exact** (`bench_overlap.py` → logs/bench_overlap_main.{log,json}; one pinned decoder, overlap off vs on):
+
+   | run (300 tokens) | ids + every step's logits | off → on tok/s | hits |
+   |---|---|---|---|
+   | greedy chat / code / prose (450-token prompt crosses the 512-slot re-plan) | identical ×3 | 22.4–22.8 → 31.4–33.4 | 92–97 % |
+   | T 0.6 / p 0.95 / k 20 (rep 1.05, seeded) chat / code / prose | identical ×3 | 20.7–21.7 → 23.6–30.9 | 67–91 % |
+   | T 0.7 / p 0.8 / k 20 chat / code / prose | identical ×3 | 20.9–21.3 → 23.8–30.0 | 71–90 % |
+   | turn ending on EOS, then turn 2 on the reused prefix (+64 greedy) | identical; seq_len 21 == committed 21 | | |
+   | turn ending on max tokens (no explicit drop) + turn 2 | identical; seq_len 61 == committed 61 | | |
+   | 200 teacher-forced random tokens (guard) | identical; paused 136 / 200 steps | 22.6 → 21.2 | 0 % |
+
+   `bench_kv_offload.py --phase parity`: tokens identical and prompt hidden states bit-equal vs the stored reference;
+   pinned vs none across the re-plan exact (Δ 0). The logits differ from `logs/kv_offload_ref.pt` by max 0.25 / KL ≤
+   3.6e-6, **identically with `--no-overlap`**. This comes from §4i, not from the overlap: the reference was recorded
+   with the old head, whose guard took the full FP16 head; the ladder now stops at 4,096 exact rows, so the other rows
+   keep their INT8 approximations.
+2. **Speed / VRAM** (`bench_kv_offload.py --phase speed --offloads pinned`, wikitext, 64 steps;
+   logs/bench_kv_offload_speed_ov_{off,16k,8k}_{greedy,t06}.*):
+
+   | prompt | greedy off | greedy on (hits) | T 0.6 off | T 0.6 on (hits) | max dedicated | spill |
+   |---|---|---|---|---|---|---|
+   | 512 | 22.29 | **33.81** (60/63) | 21.02 | 31.95 (60/63) | 3,759 | 0 |
+   | 2,048 | 20.83 | **29.71** (61/63) | 19.93 | 23.55 (46/63) | 3,759 | 0 |
+   | 4,096 | 18.08 | **22.06** (58/63) | 17.68 | 18.12 (47/63) | 3,761 | 0 |
+   | 8,192 | 11.18 | **14.14** (63/63) | 12.23 | 12.27 (58/63) | 3,761 | 0 |
+
+   Targets ≥ 28 tok/s at 512 and ≥ 22 at 4K: met (greedy). Sampling at 2K+ on prose gains less: 73–75 % hits there,
+   and a miss replays a full (long) GPU step. 8K single runs vary ±8 ms. Chat in the server: **29.3–30.1 tok/s** (was
+   20.2), hits 83–100 %.
+3. `test_cpu_lm_head.py`, `test_server_api.py` (new checks: decoder `seq_len` == committed tokens after a turn and
+   after a cancel, `/api/info` `kv_tokens`) and `node test_web_ui.mjs`: ALL PASS.
+
+### Next
+- Sampling hit rate at long context: guess with the sampler itself (same generator state) on the first N rows' top-k,
+  or launch two guesses. Needs a cloned CUDA generator; not done.
+- Long context stays PCIe-bound (§4h): at 8K the head is hidden, and the step is the ~0.6 GB/token KV stream.
 
 ---
 
@@ -706,10 +771,11 @@ decode path are untouched.
 - [x] Pinned-RAM Q8 KV offload + 1-layer-ahead prefetch (§4h): context 2560 → **16,384** by default (≤ 32768), bit-identical to the all-GPU cache, ~120 MiB less VRAM (3,767 MiB peak), 0 spill, NIAH 5/5 at 14.9K, decode 22.2 / 20.1 tok/s at 512 / 2K.
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 - [x] Milestone 1 (§4i): certified exact CPU head (per-row bound, escalation 512 → 4096 → 16384 → full) + frequency-ordered scout + split hook. Greedy / top-k bit-identical on 4,096 held-out positions, 4K fallbacks 14/64 → 0, 4K decode 15.88 → **18.68 tok/s** (target 19.0 missed by 0.3; the rest is GPU-side). §4h PCIe-bound correction.
+- [x] Milestone 2 (§4j): bit-exact CPU head / GPU graph overlap (speculative next step on the early guess; replay on a miss). Greedy decode **22.3 → 33.8 tok/s at 512, 18.1 → 22.1 at 4K**, server chat 20 → **29–30 tok/s**; ids + logits identical to `--no-overlap` (greedy, seeded sampling, EOS / max-token turns), 0 spill.
 
 ### Remaining — Speed
 1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies) and prefill attention (O(T²), 153 tok/s at 15K) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
-2. **Next (Wave 1 #2): overlap the certified head with the next GPU step** via the split hook (§4i Next).
+2. ~~Overlap the certified head with the next GPU step~~ — done (§4j). Next: better sampling guesses (§4j Next).
 3. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
 ### Remaining — Accuracy & Representation
@@ -736,6 +802,7 @@ decode path are untouched.
 - Phase 1B: `run_qwen3_nf4.py [--max-cache-len 1024] [--no-cuda-graph]`, `eval_nf4.py` (same flags); `cuda_decode_attn.cu` (+ `_binding.cpp`, `cuda_decode_attn_ops.py`, builds into `build_cuda_decode_attn/`); `test_decode_attn_kernel.py` (kernel vs fp32 SDPA, graph replay, latency); `bench_nf4_graph.py [--steps 300] [--cache-lens 1024,2048]` (parity + speed + Windows VRAM counters, ~7 min); `check_nf4_attn_precision.py` (vs fp32/fp64 attention); `profile_nf4_decode.py [--skip-candidates]` (per-category decode profile).
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
 - Certified head (§4i): `calibrate_head_order.py [--packed-only]` (writes `<ckpt>/lm_head_order.safetensors`, loaded by `load_head_order`); `bench_head_cert.py [--all]` (CPU only, 4,096 cached held-out positions, exactness per sampler + escalation + guess hit rates → logs/bench_head_cert.{log,json}); `bench_kv_offload.py --phase speed --head-sampler greedy|legacy --tag T`; API `head.set_sampling(...)`, `head.early_rows` / `head.on_guess`, `cpu_lm_head_ops.topk_canonical`.
+- Head / GPU overlap (§4j): `--overlap-rows 16384` / `--no-overlap` (`add_kv_args`, server); `bench_overlap.py [--rows N] [--steps 300] [--skip greedy sampled turns guard]` (overlap off vs on bit-exactness, ~6 min → logs/bench_overlap.{log,json}); `bench_kv_offload.py --phase speed --sampler greedy|t0.6|t0.7 [--overlap-rows N | --no-overlap]`; `NF4Decoder.spec_stats`, `drop_speculation()`.
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
 - KV offload (§4h): `--kv-offload pinned|none` + `--max-ctx N` (alias `--max-cache-len`) on `run_qwen3_nf4.py`, `eval_nf4.py`, `server_littlebit.py` (`add_kv_args` / `kv_kwargs`); `cuda_kv_offload.cpp` + `cuda_kv_offload_ops.py` (pinned alloc, async memcpy, graph memcpy-node resize; builds into `build_cuda_kv_offload/`); `bench_pcie_overlap.py` (Step 1, ~10 s); `bench_kv_offload.py --phase ref|parity|speed|niah [--lens ...]` (ref must run first on the pre-change code; speed ~25 min, niah ~10 min); `test_kv_q8.py` (record layout, host mirror, pointer-table kernels).

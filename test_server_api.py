@@ -100,6 +100,10 @@ def main():
     print(f"[3] turn 2: prompt {meta2['prompt_tokens']} tok, reused {meta2['reused_tokens']}, prefilled "
           f"{meta2['prefill_tokens']} in {pre2['prefill_ms']} ms\n    A: {a2!r}")
     check(meta2["reused_tokens"] > meta["prompt_tokens"] // 2, "KV prefix reused across turns")
+    inf = json.loads(get("/api/info")[0])
+    check(inf.get("kv_tokens") == inf["cached_tokens"] > 0,
+          f"decoder holds exactly the committed tokens ({inf.get('kv_tokens')} == {inf['cached_tokens']}, "
+          f"no speculative token left behind)")
 
     post("/api/reset")
     ev3, _ = chat(hist, temperature=0, max_new_tokens=60, repetition_penalty=1.0)
@@ -148,6 +152,7 @@ def main():
     check(got.get("concurrent") == 409, "concurrent request rejected with 409")
     info = json.loads(get("/api/info")[0])
     check(info["status"] == "ready" and not info["busy"], "server idle and healthy afterwards")
+    check(info.get("kv_tokens") == info["cached_tokens"], "cancelled turn: decoder seq_len == committed tokens")
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
 
 
