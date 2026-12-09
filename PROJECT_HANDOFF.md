@@ -741,6 +741,76 @@ Hide the ~18 ms CPU head under the next GPU step. Weights, the Q8 KV format and 
   or launch two guesses. Needs a cloned CUDA generator; not done.
 - Long context stays PCIe-bound (§4h): at 8K the head is hidden, and the step is the ~0.6 GB/token KV stream.
 
+## 4k. Milestone 3 — persistent prefix KV cache + OpenAI-compatible API + thinking budget (2026-12-10)
+
+### Prefix KV cache (`prefix_cache.py`, `NF4Decoder.export_kv` / `import_kv` / `kv_layout`)
+- Entry = the exact Q8 records of a token sequence, `[36, n, 2080]` uint8, copied byte for byte from the pinned
+  host block (all-GPU mode: from / to the GPU cache), plus the final-norm hidden state of its last token (8 KB).
+  Prefill now leaves that hidden state in `dec.out`.
+- Key = sha256(fingerprint + token ids). The fingerprint covers the checkpoint's .json / .safetensors files (small
+  ones by content, large ones by size + mtime), the record layout, `PREFILL_CHUNK`, `Q8_PER_HEAD_FROM`, the
+  tensor-core prefill settings, the torch version and the GPU name. One folder per fingerprint.
+- `lookup(ids)` returns the entry with the longest common token prefix m. KV at a slot depends only on the tokens up
+  to it, so slots 0..m-1 are the KV of `ids[:m]`. `read_into` reads them per layer straight into the pinned block
+  (RAM tier: memcpy).
+  - Exact full match + stored hidden state: no prefill; the lm_head re-runs on the hidden state under the request's
+    sampler. Stored logits would only be certified for the sampler that produced them.
+  - Otherwise: `prefill(start = min(m, len - 1))`, which is the same path the live multi-turn reuse already uses.
+- `put` happens after a turn of ≥ `--prefix-min-tokens 1024` committed tokens. The blob goes to the RAM tier (LRU,
+  `--prefix-ram-gb 1`, pageable memory) and a writer thread persists it (tmp + rename; meta last, so half-written
+  entries are never indexed). Entries that are a prefix of the new one are superseded and deleted. Disk LRU cap
+  `--prefix-cache-gb 4` in gitignored `kv_cache/`.
+- Server: `restore_prefix` runs before the prefill when the estimated saving is positive (400 tok/s prefill vs
+  1.5 GB/s read). The `meta` / `done` events report `restored_tokens`, and `/api/info` reports `prefix_cache`.
+
+### OpenAI-compatible API (`server_littlebit.py`)
+- `GET /v1/models` and `POST /v1/chat/completions`, streaming (SSE chunks, `[DONE]`, `stream_options.include_usage`)
+  and non-streaming.
+- Parameters: `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop` (≤ 4), `seed`, `logprobs` +
+  `top_logprobs` (≤ 20). Extensions: `top_k`, `repetition_penalty`, `max_thinking_tokens`, `enable_thinking` /
+  `chat_template_kwargs`.
+- Defaults are the UI presets. Reasoning goes to `reasoning_content`. Usage carries `prompt_tokens_details.cached_tokens`
+  (live + restored prefix) and `completion_tokens_details.reasoning_tokens`.
+- `/api/chat` is unchanged apart from new optional fields; both endpoints share `start_generation` (busy → 409,
+  cancel on disconnect).
+- Stop strings act on the answer channel with hold-back of possible stop prefixes; the token that completes a stop
+  string is not stepped (like a stop token).
+- logprobs = log_softmax of the certified head's logits (T = 1, before the penalty).
+
+### Thinking budget
+`max_thinking_tokens` (API + `/api/chat` + a UI slider, 0 = no limit): after N tokens inside `<think>` the tokens of
+`"</think>\n\n"` are injected. They are not sampled and use no RNG, and they are committed like generated tokens, so
+the KV cache is exactly the cache of the visible text. A budget of 0 closes right after `<think>`.
+
+### Gates
+1. **Bit-exact restore** (`bench_prefix_cache.py` → logs/bench_prefix_cache.{log,json}; 8,192-token wikitext prompt):
+
+   | step | result |
+   |---|---|
+   | fresh prefill (271 tok/s) | 30.3 s; export 0.14 s; disk write 0.60 s (585 MiB) |
+   | new cache object on the same folder (restart), pinned block zeroed | 1 entry indexed, RAM tier empty |
+   | restore from disk | **0.19 s**; **0 of 613,416,960 bytes differ** |
+   | lm_head(restored hidden) vs fresh prefill logits | bit-identical |
+   | 64 greedy steps after the restore (no prefill) | ids + logits identical to the fresh run |
+   | partial hit: 6,000 restored + 13 prefilled vs live reuse | logits + 32 greedy steps identical |
+   | RAM-tier restore of 6,000 tokens | 0.045 s |
+
+   The disk read probably came from the Windows file cache (the entry had just been written). A cold NVMe read of
+   585 MiB at ~1.5–3 GB/s would take ~0.2–0.4 s, still well under 2 s.
+   `test_prefix_cache.py` (CPU only): LCP, superseding, RAM / disk LRU, restart re-index, orphan cleanup,
+   fingerprint isolation, byte-exact reads: ALL PASS.
+2. **API / budget** (`test_openai_api.py` against the server): `/v1/models`; non-streaming == streaming content
+   (greedy); `stop` ends before ", 6" in both modes; top-5 logprobs sorted, greedy token = top-1; same seed → same
+   text; budget 48 → exactly 48 reasoning tokens, then an answer, decoder `seq_len` == committed, and the follow-up
+   turn is identical with and without prefix reuse; a 1,953-token prompt after `/api/reset` restored 1,952 tokens
+   from the cache with an identical answer; device VRAM 3,741 MiB. ALL PASS. `test_server_api.py`, `node
+   test_web_ui.mjs`: ALL PASS. `bench_kv_offload.py --phase speed` 512 / 4K: 33.94 / 22.88 tok/s, 3,759 MiB, 0 spill
+   (no regression).
+
+### Next
+- Save cost scales with the context (an 8K turn writes ~600 MB). If disk wear matters, save only on idle or only
+  for system prompts / long documents.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -772,6 +842,7 @@ Hide the ~18 ms CPU head under the next GPU step. Weights, the Q8 KV format and 
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 - [x] Milestone 1 (§4i): certified exact CPU head (per-row bound, escalation 512 → 4096 → 16384 → full) + frequency-ordered scout + split hook. Greedy / top-k bit-identical on 4,096 held-out positions, 4K fallbacks 14/64 → 0, 4K decode 15.88 → **18.68 tok/s** (target 19.0 missed by 0.3; the rest is GPU-side). §4h PCIe-bound correction.
 - [x] Milestone 2 (§4j): bit-exact CPU head / GPU graph overlap (speculative next step on the early guess; replay on a miss). Greedy decode **22.3 → 33.8 tok/s at 512, 18.1 → 22.1 at 4K**, server chat 20 → **29–30 tok/s**; ids + logits identical to `--no-overlap` (greedy, seeded sampling, EOS / max-token turns), 0 spill.
+- [x] Milestone 3 (§4k): persistent prefix KV cache (RAM + disk, LRU, byte-exact; 8K-token restore 0.19 s vs 30 s prefill), OpenAI-compatible `/v1/models` + `/v1/chat/completions` (stream / non-stream, stop, seed, logprobs), thinking budget `max_thinking_tokens` (API + UI).
 
 ### Remaining — Speed
 1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies) and prefill attention (O(T²), 153 tok/s at 15K) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
@@ -788,6 +859,7 @@ Hide the ~18 ms CPU head under the next GPU step. Weights, the Q8 KV format and 
 ### Remaining — Phase 3: Serving & Web UI
 - [x] Stage 4 served by `server_littlebit.py` (SSE streaming, multi-turn with prefix KV reuse + trimming, thinking
   toggle with collapsible reasoning, live stats, LittleBit fallback selector) — §4e.
+- [x] OpenAI-compatible API, persistent prefix KV cache, thinking budget (§4k).
 - [ ] Richer markdown, regenerate/copy, persisted conversations (§4e Next).
 
 ---
@@ -803,6 +875,7 @@ Hide the ~18 ms CPU head under the next GPU step. Weights, the Q8 KV format and 
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
 - Certified head (§4i): `calibrate_head_order.py [--packed-only]` (writes `<ckpt>/lm_head_order.safetensors`, loaded by `load_head_order`); `bench_head_cert.py [--all]` (CPU only, 4,096 cached held-out positions, exactness per sampler + escalation + guess hit rates → logs/bench_head_cert.{log,json}); `bench_kv_offload.py --phase speed --head-sampler greedy|legacy --tag T`; API `head.set_sampling(...)`, `head.early_rows` / `head.on_guess`, `cpu_lm_head_ops.topk_canonical`.
 - Head / GPU overlap (§4j): `--overlap-rows 16384` / `--no-overlap` (`add_kv_args`, server); `bench_overlap.py [--rows N] [--steps 300] [--skip greedy sampled turns guard]` (overlap off vs on bit-exactness, ~6 min → logs/bench_overlap.{log,json}); `bench_kv_offload.py --phase speed --sampler greedy|t0.6|t0.7 [--overlap-rows N | --no-overlap]`; `NF4Decoder.spec_stats`, `drop_speculation()`.
+- Prefix cache / OpenAI API (§4k): `prefix_cache.py` (`PrefixKVCache`); server `--prefix-cache-dir kv_cache --prefix-cache-gb 4 --prefix-ram-gb 1 --prefix-min-tokens 1024 | --no-prefix-cache`; `bench_prefix_cache.py [--tokens 8192]` (GPU gate, ~3 min); `test_prefix_cache.py` (CPU unit test); `test_openai_api.py` (against a running server, ~3 min).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
 - KV offload (§4h): `--kv-offload pinned|none` + `--max-ctx N` (alias `--max-cache-len`) on `run_qwen3_nf4.py`, `eval_nf4.py`, `server_littlebit.py` (`add_kv_args` / `kv_kwargs`); `cuda_kv_offload.cpp` + `cuda_kv_offload_ops.py` (pinned alloc, async memcpy, graph memcpy-node resize; builds into `build_cuda_kv_offload/`); `bench_pcie_overlap.py` (Step 1, ~10 s); `bench_kv_offload.py --phase ref|parity|speed|niah [--lens ...]` (ref must run first on the pre-change code; speed ~25 min, niah ~10 min); `test_kv_q8.py` (record layout, host mirror, pointer-table kernels).

@@ -138,6 +138,7 @@
       <div class="slider"><div class="row"><span>Top-k (0 = off)</span><b id="v-topk"></b></div><input type="range" id="topk" min="0" max="100" step="1"></div>
       <div class="slider"><div class="row"><span>Repetition penalty</span><b id="v-rep"></b></div><input type="range" id="rep" min="1" max="1.5" step="0.01"></div>
       <div class="slider"><div class="row"><span>Max new tokens</span><b id="v-max"></b></div><input type="range" id="max" min="64" max="8192" step="64"></div>
+      <div class="slider"><div class="row"><span>Thinking budget (0 = no limit)</span><b id="v-tbud"></b></div><input type="range" id="tbud" min="0" max="8192" step="64"></div>
       <div class="note" id="preset-note"></div>
       <h3>System prompt</h3>
       <textarea id="system" placeholder="Optional, e.g. You are a concise assistant."></textarea>
@@ -150,10 +151,10 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const PRESETS = {   // Qwen3 recommended sampling
-  think:   { temp: 0.6, topp: 0.95, topk: 20, rep: 1.0,  max: 1536, note: 'Thinking preset: T 0.6 · top-p 0.95 · top-k 20 (Qwen3 recommended)' },
-  nothink: { temp: 0.7, topp: 0.8,  topk: 20, rep: 1.05, max: 1024, note: 'Non-thinking preset: T 0.7 · top-p 0.8 · top-k 20 (Qwen3 recommended)' },
+  think:   { temp: 0.6, topp: 0.95, topk: 20, rep: 1.0,  max: 1536, tbud: 0, note: 'Thinking preset: T 0.6 · top-p 0.95 · top-k 20 (Qwen3 recommended)' },
+  nothink: { temp: 0.7, topp: 0.8,  topk: 20, rep: 1.05, max: 1024, tbud: 0, note: 'Non-thinking preset: T 0.7 · top-p 0.8 · top-k 20 (Qwen3 recommended)' },
 };
-const SLIDERS = { temp: 2, topp: 2, topk: 0, rep: 2, max: 0 };
+const SLIDERS = { temp: 2, topp: 2, topk: 0, rep: 2, max: 0, tbud: 0 };
 let messages = [];          // [{role, content, el}]  (conversation state lives in the browser)
 let generating = false, capacity = null, info = null, convId = 0;
 
@@ -251,7 +252,8 @@ function scroll() { const l = $('log'); l.scrollTop = l.scrollHeight; }
 
 function params() {
   return { thinking: $('thinking').checked, temperature: +$('temp').value, top_p: +$('topp').value,
-           top_k: +$('topk').value, repetition_penalty: +$('rep').value, max_new_tokens: +$('max').value };
+           top_k: +$('topk').value, repetition_penalty: +$('rep').value, max_new_tokens: +$('max').value,
+           max_thinking_tokens: +$('tbud').value > 0 ? +$('tbud').value : null };
 }
 
 async function send() {

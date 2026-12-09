@@ -573,7 +573,9 @@ class NF4Decoder:
                 torch.cuda.empty_cache()
         if all_positions:
             return torch.cat(outs, dim=1)
-        return self.model.lm_head(m.norm(h[:, -1:]))[:, -1, :]
+        hl = m.norm(h[:, -1:])
+        self.out.copy_(hl)                     # last prompt position's hidden state (prefix cache: full hits)
+        return self.model.lm_head(hl)[:, -1, :]
 
     @torch.no_grad()
     def prefill_hidden(self, input_ids):
@@ -668,6 +670,37 @@ class NF4Decoder:
             self._unwind(self._spec[0])
             self._spec = None
             self.spec_stats["dropped"] += 1
+
+    # --- prefix KV export / import (prefix_cache.py): the Q8 records, byte for byte ---
+    @property
+    def kv_layout(self):
+        """(layers, record bytes) of the Q8 cache, None for the FP16 / dynamic caches."""
+        return (len(self.kv), self.rec) if (self.mode != "dynamic" and self.q8) else None
+
+    def export_kv(self, n):
+        """Slots 0..n-1 of every layer: CPU uint8 [layers, n, rec] (a copy). Committed tokens only (n <= seq_len)."""
+        assert self.kv_layout and 0 < n <= self.seq_len, (n, self.seq_len)
+        torch.cuda.synchronize()               # every committed record has landed (kernels write the host mirror)
+        if self.offload:
+            return self.kv_host[:, :n].clone()
+        return torch.stack([t[:n] for t in self.kv]).cpu()
+
+    def import_kv(self, n, fill):
+        """Overwrite slots 0..n-1 of every layer: fill(writer) calls writer(i) -> writable uint8 numpy array
+        (n * rec bytes) for layer i and fills it. Afterwards seq_len = n (continue with prefill(start=n) / step())."""
+        assert self.kv_layout and 0 < n <= self.max_cache_len
+        self.drop_speculation()
+        torch.cuda.synchronize()
+        if self.offload:
+            fill(lambda i: self.kv_host[i, :n].view(-1).numpy())
+            self._pref, self._res_plan, self._res_valid = None, None, 0     # GPU slots: re-fetched from the host
+        else:
+            stage = torch.empty(len(self.kv), n * self.rec, dtype=torch.uint8)
+            fill(lambda i: stage[i].numpy())
+            for i, t in enumerate(self.kv):
+                t[:n].view(-1).copy_(stage[i])
+            torch.cuda.synchronize()
+        self.seq_len = n
 
     def _spec_on(self):
         """Overlap guard: pause speculation for SPEC_PAUSE steps when the recent hit rate is below SPEC_MIN_HIT."""

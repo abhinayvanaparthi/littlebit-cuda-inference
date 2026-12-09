@@ -52,3 +52,6 @@ logs/
 
 # Official GGUF baselines (bench_official_suite.py)
 models_gguf/
+
+# Persistent prefix KV cache (prefix_cache.py, server --prefix-cache-dir)
+kv_cache/
