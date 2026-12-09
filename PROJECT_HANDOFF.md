@@ -517,7 +517,80 @@ Gates vs the Q8 cache: held-out KL < 3e-3 (overall and per domain), top-1 ≥ 98
 
 ### Next
 - Longer context, if wanted, must come from the Q8 path itself (prefill peak at 512-token chunks, §4c Next), not
-  from fewer KV bits.
+  from fewer KV bits. → Done in §4h (pinned-RAM offload, 16,384 tokens).
+
+---
+
+## 4h. Pinned-RAM Q8 KV offload + 1-layer-ahead prefetch → 16,384-token context (2026-12-10)
+
+Default is now `--kv-offload pinned` with `--max-ctx 16384` (limit 32768). `--kv-offload none` is the old all-GPU
+path (default 2560). Weights untouched; output bit-identical to `none`.
+
+### Step 1: PCIe sanity check (`bench_pcie_overlap.py` → logs/bench_pcie_overlap.{log,json})
+- Pinned H2D: 11.6 GB/s at 1 MiB, **12.2–12.3 GB/s at 4–32 MiB**. Copies spread across the 1.17 GiB block of 36
+  layers run at 11.1–11.3 GB/s (page translation). `asyncEngineCount = 1`: one copy engine.
+- Overlap with the 36-layer NF4 GEMV graph (20.3 ms) on a separate stream: **0.93 / 0.99 / 1.00** at 4 / 8 / 16 MiB
+  per layer; compute slows 4–7 % while copies run. Inside one graph (per-layer copy → compute events): 0.84 / 0.89 /
+  0.94 at 1 / 4 / 8 MiB.
+- `cudaGraphExecMemcpyNodeSetParams1D` re-sizes 36 memcpy nodes in 66 µs total, bytes verified.
+- **Pinned host memory counts 1:1 as WDDM `Shared Usage`** (1 GiB pinned: 462 → 1,486 MiB). So "spill" = shared
+  growth above the post-build baseline (pinned at 16K: 78 + 1,170 = 1,248 MiB).
+
+### Design
+- **Token-major Q8 record** (`cuda_decode_attn.cu`, `CacheLayout{hs, ts, ss}`): per layer uint8 `[L, 2080]`, one
+  record per token = K int8 `[8][128]` | V int8 `[8][128]` | K scales fp16 `[8]` | V scales fp16 `[8]`. The filled
+  prefix of a layer is one contiguous `seq_len × 2080` byte copy. FP16 cache stays head-major. `q8_views()` gives
+  strided K/V/scale views for prefill.
+- **Host**: all 36 layers in one `cudaHostAlloc` block (`cuda_kv_offload.cpp`, 1,170 MiB at 16K; torch's caching host
+  allocator would round to 2 GiB). **GPU**: 2 layer slots `[2, L, 2080]` (65 MiB at 16K), layer i uses slot i & 1.
+- **Write-back**: `kv_store_q8` writes the new token's record to the GPU slot and, through the UVA-mapped pointer, to
+  the host mirror in the same kernel (+2 µs; no D2H copy).
+- **Decode graph**: a copy stream fetches layer l (waits `ev_free[l-2]`), compute waits `ev_copied[l]`. Layers 2..35
+  are H2D memcpy nodes in the captured graph, re-pointed and re-sized before each replay (`set_memcpy_sizes`).
+  Layers 0–1 are prefetched during the CPU `lm_head` (`TwoStageCPUHead.after_d2h` hook).
+- **Resident layers**: the 65 MiB slot pool is re-planned in 512-token steps; when the filled prefix is short, up to
+  34 layers stay resident in the pool (34 at ≤ 512, 10 at 2K, 5 at 4K, 0 at 16K). Kernels read the cache base from a
+  device pointer table (`decode_attention_q8_ptr` / `kv_store_q8_ptr`), so one graph serves every plan. Resident
+  layers' copy nodes shrink to 1 record (a node can't copy 0 bytes).
+- **Prefill**: already 512-token chunks; attention = fp32 math SDPA over bounded score blocks (≤ 8 MiB per kv head),
+  never a 512 × 16384 matrix. With pinned, each chunk fetches the earlier tokens of each layer through the same
+  copy-stream pipeline.
+
+### Gates (`bench_kv_offload.py --phase ref|parity|speed|niah` → logs/bench_kv_offload_<phase>.{log,json})
+1. **Bit-exact**: `none` (new layout) and `pinned` at C = 16384 vs the pre-change HEAD reference at chat512 and
+   wiki2048: 64 greedy tokens identical, max |Δlogit| **0**, KL **0**, prompt hidden states bit-equal. A 480-token
+   prompt + 64 steps across the 512-slot re-plan: pinned vs none also exact.
+2. **Speed / VRAM** (wikitext prose, 64 decode steps with the head guard on; `nvidia-smi` sampled at 4 Hz except
+   during timed decode, which it slows by 1–2 tok/s):
+
+   | mode | tokens | prefill tok/s | decode tok/s (FP16 head fallbacks) | max dedicated MiB (nvidia-smi) | WDDM spill |
+   |---|---|---|---|---|---|
+   | pinned | 512 | 443 | 22.23 (0) | 3,759 (3,757) | 0 |
+   | pinned | 2,048 | 488 | 20.05 (3) | 3,759 (3,757) | 0 |
+   | pinned | 4,096 | 373 | 15.88 (14) | 3,761 (3,759) | 0 |
+   | pinned | 8,192 | 251 | 12.58 (1) | 3,759 (3,757) | 0 |
+   | pinned | 15,360 | 157 | 7.35 (8) | 3,767 (3,765) | 0 |
+   | pinned | 15,500 | 153 | 7.42 (3) | 3,767 (3,765) | 0 |
+   | none (C 2560) | 512 | 477 | 22.64 (0) | 3,889 (3,889) | 0 |
+   | none (C 2560) | 2,048 | 468 | 20.23 (3) | 3,889 (3,889) | 0 |
+
+   Fixed-fill decode, guard off, no polling (scratch diag): pinned 22.89 / 21.44 / 19.45 / 12.84 / 7.44 at
+   512 / 2K / 4K / 8K / 16K vs none 23.34 / 22.08 / 21.07 at 512 / 2K / 4K. **~120 MiB less VRAM**, 6.4× context.
+3. **NIAH** at 14,900 tokens, single needle, depths 0 / 25 / 50 / 75 / 100 %: **5/5**.
+4. Server + UI default to 16,384 (`--max-ctx`, `--kv-offload`); `test_server_api.py` and `test_web_ui.mjs` ALL PASS
+   (decode 21–22 tok/s in chat).
+
+### Findings
+- The CPU INT8 scout saturates DRAM, so DMA during the head is slow; only layers 0–1 are fetched there.
+- In-graph copies add ~11–13 % of their own duration to GPU time (parallel unrelated copies don't), which is the
+  pinned-vs-none gap at 4K (~19.5 vs 21 tok/s clean).
+- Borrowing the allocator's reserved-but-free cache (78–128 MiB, fragmented ≤ 20 MiB) for more resident layers:
+  rejected (fragile).
+- At ≥ 8K, decode is bound by the attention itself (20.8 ms for 36 layers at 16K, `test_kv_q8.py`), not by PCIe.
+
+### Next
+- Long-context decode attention (latency-bound, see above) and prefill attention, O(T²) → 153 tok/s at 15K.
+- Close the 4K gap: more resident layers if VRAM frees up elsewhere.
 
 ---
 
@@ -546,10 +619,11 @@ Gates vs the Q8 cache: held-out KL < 3e-3 (overall and per domain), top-1 ≥ 98
 - [x] Official lm-eval suite harness `bench_official_suite.py` (FP16 / official Q4_K_M GGUF / Stage 4), smoke-verified on all 3 (§4f).
 - [x] Sub-8-bit KV shootout `shootout_kv_q4.py` → **negative**: 4-bit KV KL 1.2e-2–2.0e-2 vs Q8 (gate 3e-3); Q8 kept, no 4/5/6-bit KV kernel (§4g).
 - [x] `eval_nf4.py` UTF-8-safe streaming (`text_stream.py`: whole-character incremental decode + UTF-8 console).
+- [x] Pinned-RAM Q8 KV offload + 1-layer-ahead prefetch (§4h): context 2560 → **16,384** by default (≤ 32768), bit-identical to the all-GPU cache, ~120 MiB less VRAM (3,767 MiB peak), 0 spill, NIAH 5/5 at 14.9K, decode 22.2 / 20.1 tok/s at 512 / 2K.
 - [x] Phase 1B Step 3: two-stage CPU `lm_head` (INT8 scout + exact FP16 top-512 re-score + full-FP16 guard) → **23.8 tok/s pure decode, 18.7–21.6 tok/s chat**, sampled output byte-identical to the FP16 head (§4b).
 
 ### Remaining — Speed
-1. Long-context decode attention (latency-bound, ~4.4 ms/token at 4K) and 4096-token context without prefill spill (§4c Next). Not via a 4/5/6-bit KV cache: closed negative (§4g).
+1. Long-context decode + prefill attention (latency-bound: 20.8 ms/token of attention at 16K; prefill 153 tok/s at 15K) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
 2. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
 ### Remaining — Accuracy & Representation
@@ -577,7 +651,8 @@ Gates vs the Q8 cache: held-out KL < 3e-3 (overall and per domain), top-1 ≥ 98
 - Phase 1B Step 3: `cpu_lm_head.cpp` + `cpu_lm_head_ops.py` (`TwoStageCPUHead`, builds into `build_cpu_lm_head/`); `run_qwen3_nf4.py` / `eval_nf4.py` `[--fp16-head] [--head-topk 512] [--head-guard 0.01]` (`eval_nf4.py --seed N` for A/B); `test_cpu_lm_head.py` (CPUID, per-ISA kernel vs fp64, Stage B bit-identity, latency); `bench_nf4_head.py` (greedy + teacher-forced + 4,096 held-out positions, guard simulation, speed + VRAM counters, ~15 min).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
-- Phase 3 web UI: `server_littlebit.py [--backend stage4|littlebit] [--port 8000] [--max-cache-len 2560]` → open
+- KV offload (§4h): `--kv-offload pinned|none` + `--max-ctx N` (alias `--max-cache-len`) on `run_qwen3_nf4.py`, `eval_nf4.py`, `server_littlebit.py` (`add_kv_args` / `kv_kwargs`); `cuda_kv_offload.cpp` + `cuda_kv_offload_ops.py` (pinned alloc, async memcpy, graph memcpy-node resize; builds into `build_cuda_kv_offload/`); `bench_pcie_overlap.py` (Step 1, ~10 s); `bench_kv_offload.py --phase ref|parity|speed|niah [--lens ...]` (ref must run first on the pre-change code; speed ~25 min, niah ~10 min); `test_kv_q8.py` (record layout, host mirror, pointer-table kernels).
+- Phase 3 web UI: `server_littlebit.py [--backend stage4|littlebit] [--port 8000] [--max-ctx 16384] [--kv-offload pinned|none]` → open
   http://127.0.0.1:8000/ (UI `web/index.html`; legacy engine `littlebit_legacy.py`; streaming detokenizer
   `text_stream.py`); tests against a running server: `.venv\Scripts\python.exe test_server_api.py` (~3 min),
   `node test_web_ui.mjs` (headless Chrome/Edge via DevTools, screenshot to logs/web_ui.png, ~1 min).

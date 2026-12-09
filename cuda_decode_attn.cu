@@ -7,10 +7,15 @@
 // memory, so one CUDA graph serves every position and no work is spent on empty cache slots.
 //
 // Two cache formats:
-//   fp16  K, V [1, n_kv, L, 128] __half
-//   q8    K, V [1, n_kv, L, 128] int8 + per-(head, slot) fp16 scale [1, n_kv, L]  (symmetric per-head INT8:
-//         scale = fp16(max|x| / 127), q = clamp(round(x / scale), -127, 127)). kv_store_q8 quantizes new tokens
-//         into the cache; the attention kernel computes score = (q . k_int) * scale_k and P.V with p * scale_v.
+//   fp16  K, V [1, n_kv, L, 128] __half (head-major)
+//   q8    token-major records, one per slot: uint8 [L, REC], REC = n_kv * 260 bytes (2,080 for 8 kv heads):
+//           K int8 [n_kv][128] | V int8 [n_kv][128] | K scale fp16 [n_kv] | V scale fp16 [n_kv]
+//         so the filled prefix of a layer (slots 0 .. n-1) is one contiguous n * REC block: the pinned-RAM cache
+//         (run_qwen3_nf4.py --kv-offload pinned) streams exactly that block to the GPU per layer. Symmetric
+//         per-(head, slot) INT8: scale = fp16(max|x| / 127), q = clamp(round(x / scale), -127, 127).
+//         kv_store_q8 quantizes new tokens into the cache (and optionally into a mapped host mirror); the
+//         attention kernel computes score = (q . k_int) * scale_k and P.V with p * scale_v. The layout only
+//         changes addresses: the arithmetic and its order are those of the former head-major q8 kernel.
 //         Keys are stored as k' = H128 (k - mu): mu is a fixed per-(layer, kv head) vector (calibrated mean of the
 //         post-RoPE keys) and H128 the orthonormal 128-point Hadamard transform. Both are exact for attention:
 //         q.(k - mu) = q.k - q.mu shifts every score of a query by the same constant (softmax unchanged), and
@@ -44,15 +49,30 @@ __device__ __forceinline__ void fwht128_warp(float v[4], int lane) {
     for (int j = 0; j < 4; j++) v[j] *= INV_SQRT128;
 }
 
+// Cache addressing (elements of the K / V type; scales in __half): element d of key j of kv head h is
+// K[h * hs + j * ts + d], its scale Ks[h + j * ss] (q8 only). fp16: hs = L * 128, ts = 128. q8: hs = 128, ts = REC,
+// ss = REC / 2.
+struct CacheLayout { size_t hs, ts, ss; };
+
 // NREP > 0: compile-time n_rep (all head loops unrolled, so the per-key shuffle reductions of the heads and keys
 // interleave instead of running as one serial chain); NREP == 0: runtime n_rep.
+// q8 only: pp != null -> the record cache base is read from device memory (*pp) instead of Kp: a CUDA graph whose
+// layers move between buffers (pinned-RAM cache, resident layers) patches a pointer table, not kernel parameters.
 template <bool Q8, int NREP>
 __global__ void __launch_bounds__(THREADS) decode_attn_split_kernel(
-    const __half* __restrict__ q, const void* __restrict__ Kp, const void* __restrict__ Vp,
-    const __half* __restrict__ Ks, const __half* __restrict__ Vs,
+    const __half* __restrict__ q, const void* Kp, const void* Vp, const __half* Ks, const __half* Vs,
+    const CacheLayout lay, const uint8_t* const* __restrict__ pp,
     const int64_t* __restrict__ pos, float* __restrict__ part_m, float* __restrict__ part_l,
-    float* __restrict__ part_acc, int n_rep_rt, int max_len, int num_splits, float scale, int rot_q)
+    float* __restrict__ part_acc, int n_rep_rt, int num_splits, float scale, int rot_q)
 {
+    if (Q8 && pp != nullptr) {
+        const int n_kv = gridDim.y;
+        const uint8_t* base = *pp;
+        Kp = base;
+        Vp = base + (size_t)n_kv * HEAD_DIM;
+        Ks = reinterpret_cast<const __half*>(base + (size_t)2 * n_kv * HEAD_DIM);
+        Vs = Ks + n_kv;
+    }
     const int n_rep = NREP > 0 ? NREP : n_rep_rt;
     const int s = blockIdx.x, kvh = blockIdx.y;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -78,7 +98,7 @@ __global__ void __launch_bounds__(THREADS) decode_attn_split_kernel(
 
     for (int i = tid; i < n_rep * HEAD_DIM; i += THREADS)
         qs[i / HEAD_DIM][i % HEAD_DIM] = __half2float(q[head0 * HEAD_DIM + i]);
-    if (Q8 && tid < nj) vsc[tid] = __half2float(Vs[(size_t)kvh * max_len + j0 + tid]);
+    if (Q8 && tid < nj) vsc[tid] = __half2float(Vs[(size_t)kvh + (size_t)(j0 + tid) * lay.ss]);
     __syncthreads();
     if (Q8 && rot_q) {                                 // keys are stored Hadamard-rotated: rotate q the same way
         for (int h = warp; h < n_rep; h += THREADS / 32) {
@@ -102,13 +122,13 @@ __global__ void __launch_bounds__(THREADS) decode_attn_split_kernel(
         ksr[u] = 1.f;
         if (j < j1) {
             if constexpr (Q8) {
-                const int8_t* Kh = static_cast<const int8_t*>(Kp) + (size_t)kvh * max_len * HEAD_DIM;
-                const char4 kc = __ldg(reinterpret_cast<const char4*>(Kh + (size_t)j * HEAD_DIM + lane * 4));
+                const int8_t* Kh = static_cast<const int8_t*>(Kp) + (size_t)kvh * lay.hs;
+                const char4 kc = __ldg(reinterpret_cast<const char4*>(Kh + (size_t)j * lay.ts + lane * 4));
                 kr[u] = make_float4((float)kc.x, (float)kc.y, (float)kc.z, (float)kc.w);
-                ksr[u] = __half2float(Ks[(size_t)kvh * max_len + j]);
+                ksr[u] = __half2float(Ks[(size_t)kvh + (size_t)j * lay.ss]);
             } else {
-                const __half* Kh = static_cast<const __half*>(Kp) + (size_t)kvh * max_len * HEAD_DIM;
-                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(Kh + (size_t)j * HEAD_DIM + lane * 4));
+                const __half* Kh = static_cast<const __half*>(Kp) + (size_t)kvh * lay.hs;
+                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(Kh + (size_t)j * lay.ts + lane * 4));
                 const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
                 const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
                 kr[u] = make_float4(a.x, a.y, b.x, b.y);
@@ -162,7 +182,7 @@ __global__ void __launch_bounds__(THREADS) decode_attn_split_kernel(
         float vr[VB];
 #pragma unroll
         for (int u = 0; u < VB; ++u) {
-            const size_t off = ((size_t)kvh * max_len + j0 + jb + u) * HEAD_DIM + tid;
+            const size_t off = (size_t)kvh * lay.hs + (size_t)(j0 + jb + u) * lay.ts + tid;
             if (jb + u < nj) {
                 if constexpr (Q8) vr[u] = (float)__ldg(static_cast<const int8_t*>(Vp) + off);
                 else vr[u] = __half2float(__ldg(static_cast<const __half*>(Vp) + off));
@@ -222,14 +242,17 @@ __global__ void __launch_bounds__(THREADS) decode_attn_merge_kernel(
     out[h * HEAD_DIM + tid] = __float2half(acc / L);
 }
 
-// Quantize n new tokens of K and V ([1, n_kv, n, 128] fp16, contiguous) into the q8 cache at slots
-// pos[0] + t. Block = 8 warps; warp w of block (t, kv, g) handles head g * 8 + w of K (kv = 0) or V (kv = 1).
+// Quantize n new tokens of K and V ([1, n_kv, n, 128] fp16, contiguous) into the q8 record cache at slots
+// pos[0] + t, and the same bytes into `mirror` if non-null (a mapped pinned host copy of the layer: the GPU
+// writes it through PCIe, so the pinned-RAM cache needs no separate D2H copy). Block = 8 warps; warp w of block
+// (t, kv, g) handles head g * 8 + w of K (kv = 0) or V (kv = 1).
 // Keys: x = k - kmu[head] (kmu fp32 [n_kv, 128] or null), then H128 x if rot_k; values as is.
 __global__ void __launch_bounds__(256) kv_store_q8_kernel(
-    const __half* __restrict__ k, const __half* __restrict__ v, int8_t* __restrict__ Kq, __half* __restrict__ Ks,
-    int8_t* __restrict__ Vq, __half* __restrict__ Vs, const int64_t* __restrict__ pos, const float* __restrict__ kmu,
-    int rot_k, int n, int n_kv, int max_len)
+    const __half* __restrict__ k, const __half* __restrict__ v, uint8_t* cache, uint8_t* const* __restrict__ pp,
+    uint8_t* __restrict__ mirror, const int64_t* __restrict__ pos, const float* __restrict__ kmu,
+    int rot_k, int n, int n_kv)
 {
+    if (pp != nullptr) cache = *pp;                    // cache base from a device pointer table (graph-patchable)
     const int t = blockIdx.x, which = blockIdx.y;
     const int h = blockIdx.z * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (h >= n_kv) return;
@@ -251,34 +274,64 @@ __global__ void __launch_bounds__(256) kv_store_q8_kernel(
     const float s = __half2float(s16);
     const float inv = s > 0.f ? 1.f / s : 0.f;
     auto qz = [&](float y) { return (signed char)max(-127, min(127, __float2int_rn(y * inv))); };
-    const size_t slot = (size_t)(*pos) + t;
-    int8_t* dq = (which == 0 ? Kq : Vq) + ((size_t)h * max_len + slot) * HEAD_DIM + lane * 4;
-    *reinterpret_cast<char4*>(dq) = make_char4(qz(x[0]), qz(x[1]), qz(x[2]), qz(x[3]));
-    if (lane == 0) (which == 0 ? Ks : Vs)[(size_t)h * max_len + slot] = s16;
+    const size_t rec = (size_t)n_kv * 260;
+    const size_t base = ((size_t)(*pos) + t) * rec;
+    const size_t code = base + (size_t)which * n_kv * HEAD_DIM + (size_t)h * HEAD_DIM + lane * 4;
+    const size_t sc = base + (size_t)2 * n_kv * HEAD_DIM + ((size_t)which * n_kv + h) * 2;
+    const char4 c4 = make_char4(qz(x[0]), qz(x[1]), qz(x[2]), qz(x[3]));
+    *reinterpret_cast<char4*>(cache + code) = c4;
+    if (lane == 0) *reinterpret_cast<__half*>(cache + sc) = s16;
+    if (mirror != nullptr) {
+        *reinterpret_cast<char4*>(mirror + code) = c4;
+        if (lane == 0) *reinterpret_cast<__half*>(mirror + sc) = s16;
+    }
 }
 
 extern "C" int decode_attn_num_splits(int max_len) { return (max_len + CHUNK - 1) / CHUNK; }
 
-extern "C" void launch_decode_attention(
-    const __half* q, const void* K, const void* V, const __half* Ks, const __half* Vs, int q8,
-    const int64_t* pos, float* part_m, float* part_l, float* part_acc, __half* out, int n_heads, int n_kv,
-    int max_len, float scale, int rot_q, cudaStream_t stream)
+static void launch_split(bool q8, int n_rep, dim3 grid, cudaStream_t stream, const __half* q, const void* K,
+                         const void* V, const __half* Ks, const __half* Vs, CacheLayout lay, const uint8_t* const* pp,
+                         const int64_t* pos, float* part_m, float* part_l, float* part_acc, int num_splits,
+                         float scale, int rot_q)
 {
-    const int n_rep = n_heads / n_kv;
-    const int num_splits = decode_attn_num_splits(max_len);
-    const dim3 grid(num_splits, n_kv);
 #define SPLIT(Q, R) decode_attn_split_kernel<Q, R><<<grid, THREADS, 0, stream>>>( \
-        q, K, V, Ks, Vs, pos, part_m, part_l, part_acc, n_rep, max_len, num_splits, scale, rot_q)
+        q, K, V, Ks, Vs, lay, pp, pos, part_m, part_l, part_acc, n_rep, num_splits, scale, rot_q)
     if (q8) { if (n_rep == 4) SPLIT(true, 4);  else SPLIT(true, 0); }
     else    { if (n_rep == 4) SPLIT(false, 4); else SPLIT(false, 0); }
 #undef SPLIT
+}
+
+// fp16 head-major cache K, V [1, n_kv, max_len, 128]
+extern "C" void launch_decode_attention(
+    const __half* q, const void* K, const void* V, const int64_t* pos, float* part_m, float* part_l,
+    float* part_acc, __half* out, int n_heads, int n_kv, int max_len, float scale, cudaStream_t stream)
+{
+    const int num_splits = decode_attn_num_splits(max_len);
+    const CacheLayout lay{(size_t)max_len * HEAD_DIM, HEAD_DIM, 0};
+    launch_split(false, n_heads / n_kv, dim3(num_splits, n_kv), stream, q, K, V, nullptr, nullptr, lay, nullptr,
+                 pos, part_m, part_l, part_acc, num_splits, scale, 0);
+    decode_attn_merge_kernel<<<n_heads, THREADS, 0, stream>>>(pos, part_m, part_l, part_acc, out, num_splits);
+}
+
+// q8 record cache uint8 [max_len, n_kv * 260] at `cache`, or (pp != null) at the address stored in *pp
+extern "C" void launch_decode_attention_q8(
+    const __half* q, const uint8_t* cache, const int64_t* pp, const int64_t* pos, float* part_m, float* part_l,
+    float* part_acc, __half* out, int n_heads, int n_kv, int max_len, float scale, int rot_q, cudaStream_t stream)
+{
+    const int num_splits = decode_attn_num_splits(max_len);
+    const size_t rec = (size_t)n_kv * 260;
+    const CacheLayout lay{HEAD_DIM, rec, rec / 2};
+    const __half* ks = cache ? reinterpret_cast<const __half*>(cache + (size_t)2 * n_kv * HEAD_DIM) : nullptr;
+    launch_split(true, n_heads / n_kv, dim3(num_splits, n_kv), stream, q, cache,
+                 cache ? cache + (size_t)n_kv * HEAD_DIM : nullptr, ks, ks ? ks + n_kv : nullptr, lay,
+                 reinterpret_cast<const uint8_t* const*>(pp), pos, part_m, part_l, part_acc, num_splits, scale, rot_q);
     decode_attn_merge_kernel<<<n_heads, THREADS, 0, stream>>>(pos, part_m, part_l, part_acc, out, num_splits);
 }
 
 extern "C" void launch_kv_store_q8(
-    const __half* k, const __half* v, int8_t* Kq, __half* Ks, int8_t* Vq, __half* Vs, const int64_t* pos,
-    const float* kmu, int rot_k, int n, int n_kv, int max_len, cudaStream_t stream)
+    const __half* k, const __half* v, uint8_t* cache, const int64_t* pp, uint8_t* mirror, const int64_t* pos,
+    const float* kmu, int rot_k, int n, int n_kv, cudaStream_t stream)
 {
     kv_store_q8_kernel<<<dim3(n, 2, (n_kv + 7) / 8), 256, 0, stream>>>(
-        k, v, Kq, Ks, Vq, Vs, pos, kmu, rot_k, n, n_kv, max_len);
+        k, v, cache, reinterpret_cast<uint8_t* const*>(pp), mirror, pos, kmu, rot_k, n, n_kv);
 }

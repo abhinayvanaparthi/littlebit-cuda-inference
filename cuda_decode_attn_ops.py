@@ -3,12 +3,16 @@ cuda_decode_attn_ops.py - loader + helpers for cuda_decode_attn.cu (fp32 GQA dec
 
   ws = DecodeAttnWorkspace(n_heads=32, max_len=1024)
   out = decode_attention(q, k_cache, v_cache, pos, ws, scale)          # fp16 cache, q [1,32,1,128] -> [32,128] fp16
-  out = decode_attention(q, kq, vq, pos, ws, scale, ks, vs, rot_q=True)   # int8 cache + fp16 per-(head, slot) scales
-  kv_store_q8(k, v, kq, ks, vq, vs, pos, k_center, rot_k=True)          # quantize [1,kv,n,128] into slots pos..pos+n-1
+  cache = new_q8_cache(max_len, n_kv)                                  # uint8 [max_len, n_kv * 260] token-major records
+  out = decode_attention_q8(q, cache, pos, ws, scale, rot_q=True)      # int8 codes + fp16 per-(head, slot) scales
+  kv_store_q8(k, v, cache, pos, k_center, rot_k=True, mirror_ptr=0)    # quantize [1,kv,n,128] into slots pos..pos+n-1
+  kq, vq, ks, vs = q8_views(cache, n_kv)                               # strided views [L, kv, 128] int8 / [L, kv] fp16
   fwht128 / prep_keys_ref / quantize_kv_ref / dequantize_kv             # PyTorch copies of the int8 format (bit-exact)
   decode_attention_ref(...)                                            # PyTorch math SDPA in fp32 (the eager path's numerics)
 
-Q8 key format: k' = H128 (k - k_center), per-head INT8 (exact for attention: see cuda_decode_attn.cu).
+Q8 key format: k' = H128 (k - k_center), per-head INT8 (exact for attention: see cuda_decode_attn.cu). One record per
+slot: K int8 [kv][128] | V int8 [kv][128] | K scale fp16 [kv] | V scale fp16 [kv] (2,080 bytes for 8 kv heads), so a
+layer's filled slots 0..n-1 are one contiguous n * 2,080-byte block (the unit the pinned-RAM cache streams).
 """
 import os
 
@@ -47,13 +51,48 @@ class DecodeAttnWorkspace:
         self.part_acc = torch.empty(n_heads * s * 128, dtype=torch.float32, device=device)
 
 
-def decode_attention(q, k, v, pos, ws, scale, k_scale=None, v_scale=None, rot_q=False):
-    return get_attn_ext().decode_attention(q, k, v, pos, ws.part_m, ws.part_l, ws.part_acc, float(scale),
-                                           k_scale, v_scale, rot_q)
+def decode_attention(q, k, v, pos, ws, scale):
+    """fp16 cache k, v [1, n_kv, max_len, 128]."""
+    return get_attn_ext().decode_attention(q, k, v, pos, ws.part_m, ws.part_l, ws.part_acc, float(scale))
 
 
-def kv_store_q8(k, v, kq, ks, vq, vs, pos, k_center=None, rot_k=False):
-    get_attn_ext().kv_store_q8(k, v, kq, ks, vq, vs, pos, k_center, rot_k)
+def decode_attention_q8(q, cache, pos, ws, scale, rot_q=False):
+    """q8 record cache [max_len, n_kv * 260] uint8."""
+    return get_attn_ext().decode_attention_q8(q, cache, pos, ws.part_m, ws.part_l, ws.part_acc, float(scale), rot_q)
+
+
+def kv_store_q8(k, v, cache, pos, k_center=None, rot_k=False, mirror_ptr=0):
+    get_attn_ext().kv_store_q8(k, v, cache, pos, k_center, rot_k, int(mirror_ptr))
+
+
+def decode_attention_q8_ptr(q, ptr, max_len, n_kv, pos, ws, scale, rot_q=False):
+    """decode_attention_q8 with the cache address read on the device from ptr (CUDA int64[1]): a CUDA graph can move
+    a layer's cache by rewriting the pointer table. max_len (>= live length) only sizes the grid."""
+    return get_attn_ext().decode_attention_q8_ptr(q, ptr, int(max_len), int(n_kv), pos, ws.part_m, ws.part_l,
+                                                  ws.part_acc, float(scale), rot_q)
+
+
+def kv_store_q8_ptr(k, v, ptr, pos, k_center=None, rot_k=False, mirror_ptr=0):
+    get_attn_ext().kv_store_q8_ptr(k, v, ptr, pos, k_center, rot_k, int(mirror_ptr))
+
+
+def q8_rec_bytes(n_kv):
+    return n_kv * 260
+
+
+def new_q8_cache(max_len, n_kv, device="cuda:0"):
+    return torch.zeros(max_len, q8_rec_bytes(n_kv), dtype=torch.uint8, device=device)
+
+
+def q8_views(cache, n_kv):
+    """Strided views of a q8 record cache [L, n_kv * 260] (or any [..., L, rec] block): K / V codes int8
+    [..., L, n_kv, 128] and K / V scales fp16 [..., L, n_kv]."""
+    w = n_kv * 128
+    kq = cache[..., :w].view(torch.int8).unflatten(-1, (n_kv, 128))
+    vq = cache[..., w:2 * w].view(torch.int8).unflatten(-1, (n_kv, 128))
+    ks = cache[..., 2 * w:2 * w + 2 * n_kv].view(torch.float16)
+    vs = cache[..., 2 * w + 2 * n_kv:2 * w + 4 * n_kv].view(torch.float16)
+    return kq, vq, ks, vs
 
 
 INV_SQRT128 = torch.tensor(0.08838834764831845, dtype=torch.float32).item()

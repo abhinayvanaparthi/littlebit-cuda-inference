@@ -8,14 +8,17 @@ run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=1
     --head-guard of the softmax mass, that token uses the full FP16 head. --fp16-head = plain FP16 CPUHeadWrapper.
   * Every decoder layer runs 4 fused launches: Q+K+V, o_proj, Gate+Up(+SiLU*mul), down_proj; the 128-point
     Hadamard of each input happens inside those launches.
-  * Decode runs through NF4Decoder: a static KV cache (--max-cache-len slots) and one CUDA graph, so the
+  * Decode runs through NF4Decoder: a static KV cache (--max-ctx slots) and one CUDA graph, so the
     ~1,500 small launches per token replay as a single graph; attention is the fp32 cuda_decode_attn kernel.
     Prefill is chunked into the static cache with fp32 attention (O(T) VRAM).
+  * KV cache (--kv-offload pinned, default): INT8 (Q8) records of all 36 layers in pinned host RAM (73.1 KiB/token,
+    --max-ctx default 16384, up to 32768); the GPU keeps a 2-slot pool (65 MiB at 16384) that a copy stream fills one
+    layer ahead of the compute. Bit-identical to --kv-offload none (all layers on the GPU, default 2560 tokens).
     --no-cuda-graph falls back to the eager DynamicCache loop.
   * Loads partial checkpoints (e.g. the 2-layer smoke checkpoint) by reading num_layers_quantized.
 
-Run:  .\\run_with_msvc.bat run_qwen3_nf4.py --prompt "..." --max-new-tokens 64 [--max-cache-len 2048] [--no-cuda-graph]
-                                     [--fp16-head] [--head-topk 512] [--head-guard 0.01]
+Run:  .\\run_with_msvc.bat run_qwen3_nf4.py --prompt "..." --max-new-tokens 64 [--max-ctx 16384] [--kv-offload pinned|none]
+                                     [--kv-fp16] [--no-cuda-graph] [--fp16-head] [--head-topk 512] [--head-guard 0.01]
 """
 
 import argparse
@@ -33,7 +36,10 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEm
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from cpu_lm_head_ops import TwoStageCPUHead
-from cuda_decode_attn_ops import DecodeAttnWorkspace, decode_attention, dequantize_kv, fwht128, kv_store_q8
+from cuda_decode_attn_ops import (DecodeAttnWorkspace, decode_attention, decode_attention_q8, decode_attention_q8_ptr,
+                                  dequantize_kv, fwht128, kv_store_q8, kv_store_q8_ptr, new_q8_cache, q8_rec_bytes,
+                                  q8_views)
+from cuda_kv_offload_ops import H2D, alloc_pinned, get_offload_ext
 from cuda_nf4_hadamard_ops import NF4HadamardLinear, NF4Qwen3Attention, NF4Qwen3MLP, get_ext, set_prefill_tc
 from run_qwen3_int2 import CPUEmbeddingWrapper, CPUHeadWrapper, sample_next_token
 
@@ -45,10 +51,18 @@ DEFAULT_CKPT = "./qwen3-8b-nf4-hadamard"
 # 2560 keeps ~75 MiB. (FP16 cache, --kv-fp16: 1024; 2048 spilled.)
 DEFAULT_MAX_CACHE_LEN = 2560
 DEFAULT_MAX_CACHE_LEN_FP16 = 1024
+# --kv-offload pinned: the Q8 cache of all 36 layers lives in pinned host RAM (73.1 KiB/token: 1.14 GiB at 16,384);
+# the GPU holds two ping-pong layer slots (2 x 2,080 B/token: 65 MiB at 16,384) that a copy stream refills one layer
+# ahead of the compute (bench_pcie_overlap.py: 12.3 GB/s H2D, overlap 0.84-0.94 inside the decode graph).
+DEFAULT_KV_OFFLOAD = "pinned"
+DEFAULT_MAX_CTX_PINNED = 16384
+MAX_CTX_LIMIT = 32768                       # decode-attention kernel: <= 512 pieces of 64 keys
 
 
-def default_cache_len(kv_dtype):
-    return DEFAULT_MAX_CACHE_LEN if kv_dtype == "q8" else DEFAULT_MAX_CACHE_LEN_FP16
+def default_cache_len(kv_dtype, kv_offload="none"):
+    if kv_dtype != "q8":
+        return DEFAULT_MAX_CACHE_LEN_FP16
+    return DEFAULT_MAX_CTX_PINNED if kv_offload == "pinned" else DEFAULT_MAX_CACHE_LEN
 # static KV cache format: "q8" = per-(kv head, slot) symmetric INT8 + fp16 scale (73 KiB/token), "fp16" (144 KiB/token)
 DEFAULT_KV_DTYPE = "q8"
 # per-(layer, kv head) post-RoPE key mean subtracted before the Q8 key rotation (calibrate_kv_center.py)
@@ -182,6 +196,15 @@ class NF4Decoder:
     mode="static"  the same computation launched eagerly (used to check that graph replay is exact).
     mode="dynamic" the eager HF forward with a DynamicCache (the pre-graph path, --no-cuda-graph).
 
+    Q8 cache: per layer uint8 [max_cache_len, 2080] token-major records (cuda_decode_attn.cu).
+    kv_offload="none"    all 36 layers on the GPU (73.1 KiB/token).
+    kv_offload="pinned"  all 36 layers in one pinned host block; the GPU holds 2 slots of one layer each. Layer i
+                   computes on slot i & 1 while a copy stream fills slot (i + 1) & 1 with layer i + 1's filled
+                   slots 0 .. n-1 (one contiguous cudaMemcpyAsync; it waits until layer i - 1's attention released
+                   that slot). kv_store_q8 writes each new token into the slot and, through the mapped pointer,
+                   into the host block. Same bytes, same kernels: bit-identical to "none". In the CUDA graph the
+                   36 copies are memcpy nodes resized before each replay (cudaGraphExecMemcpyNodeSetParams1D).
+
     Static-mode prefill runs the prompt in PREFILL_CHUNK-token chunks straight into the static cache; attention
     is math SDPA on fp32 inputs (what the eager path computes) in query blocks of <= PREFILL_SCORE_BUDGET scores,
     so memory is O(T). The HF path materializes all T x T scores at once (no flash attention in Windows torch
@@ -194,41 +217,79 @@ class NF4Decoder:
     Q8_SCORE_BUDGET = 1 << 21               # fp32 scores per (kv head, query block) of the Q8 cache prefill (8 MiB)
     Q8_PER_HEAD_FROM = 1024                 # Q8 prefill attention per kv head once a chunk attends to > 1024 slots
 
-    def __init__(self, model, max_cache_len=None, mode="graph", kv_dtype=DEFAULT_KV_DTYPE):
+    def __init__(self, model, max_cache_len=None, mode="graph", kv_dtype=DEFAULT_KV_DTYPE, kv_offload=None):
         assert mode in ("graph", "static", "dynamic"), mode
         assert kv_dtype in ("q8", "fp16"), kv_dtype
-        max_cache_len = max_cache_len or default_cache_len(kv_dtype)
+        if kv_offload is None:
+            kv_offload = DEFAULT_KV_OFFLOAD if (kv_dtype == "q8" and mode != "dynamic") else "none"
+        assert kv_offload in ("none", "pinned"), kv_offload
+        assert kv_offload == "none" or (kv_dtype == "q8" and mode != "dynamic"), "--kv-offload pinned needs the Q8 cache"
+        max_cache_len = max_cache_len or default_cache_len(kv_dtype, kv_offload)
         self.model, self.mode, self.max_cache_len = model, mode, max_cache_len
         self.kv_dtype = kv_dtype if mode != "dynamic" else "fp16"
+        self.kv_offload = kv_offload
+        self.offload = kv_offload == "pinned"
         self.seq_len = 0
         self.cache = None
         self.graph = None
         self.capture_s = 0.0
+        self.kv_bytes = self.host_bytes = 0
         if mode == "dynamic":
             return
-        assert max_cache_len % 64 == 0 and max_cache_len >= 64, "--max-cache-len must be a multiple of 64"
+        assert max_cache_len % 64 == 0 and 64 <= max_cache_len <= MAX_CTX_LIMIT, \
+            f"--max-cache-len must be a multiple of 64 in [64, {MAX_CTX_LIMIT}]"
         cfg = model.config
         a0 = model.model.layers[0].self_attn
+        n_layers = len(model.model.layers)
         self.n_kv, self.head_dim = cfg.num_key_value_heads, a0.head_dim
         self.n_rep = cfg.num_attention_heads // cfg.num_key_value_heads
-        shape = (1, self.n_kv, max_cache_len, self.head_dim)
         kw = dict(dtype=torch.float16, device=CUDA_DEVICE)
         self.q8 = kv_dtype == "q8"
-        cache_kw = dict(dtype=torch.int8, device=CUDA_DEVICE) if self.q8 else kw
-        self.k = [torch.zeros(shape, **cache_kw) for _ in model.model.layers]
-        self.v = [torch.zeros(shape, **cache_kw) for _ in model.model.layers]
-        if self.q8:          # per-(kv head, slot) fp16 scales; keys stored as H128 (k - center)
-            self.ks = [torch.zeros(shape[:3], **kw) for _ in model.model.layers]
-            self.vs = [torch.zeros(shape[:3], **kw) for _ in model.model.layers]
+        if self.q8:          # token-major records: codes + per-(kv head, slot) fp16 scales; keys stored as H128 (k - center)
+            self.rec = q8_rec_bytes(self.n_kv)
+            if self.offload:
+                ext = get_offload_ext()
+                self.kv_host = alloc_pinned(n_layers * max_cache_len * self.rec).view(n_layers, max_cache_len, self.rec)
+                self.kv_host.zero_()
+                dev_base, host_base = ext.device_ptr(self.kv_host), self.kv_host.data_ptr()
+                lay_bytes = max_cache_len * self.rec
+                self.mirror = [dev_base + i * lay_bytes for i in range(n_layers)]      # kernels write through these
+                self.host_src = [host_base + i * lay_bytes for i in range(n_layers)]   # H2D copy sources
+                # GPU pool = 2 slots of max_cache_len records. Prefill (and eager decode) use the 2 slots. The decode
+                # graph re-plans the pool by fill: capacity S, layers 0..R-1 resident (only the new token is
+                # written), the others alternate between 2 slots of S records (_plan / _base)
+                self.kv_slot = torch.zeros(2, max_cache_len, self.rec, dtype=torch.uint8, device=CUDA_DEVICE)
+                self.kv = [self.kv_slot[i & 1] for i in range(n_layers)]
+                self.kv_pool = self.kv_slot.view(-1)
+                self.kv_ptr = torch.tensor([t.data_ptr() for t in self.kv], dtype=torch.int64, device=CUDA_DEVICE)
+                self._plan_cur = (max_cache_len, 0)            # plan the pointer table / memcpy nodes hold
+                self._res_plan, self._res_valid = None, 0      # resident regions: plan, tokens they hold
+                self.copy_stream = torch.cuda.Stream()
+                self.ev_copied = [torch.cuda.Event() for _ in range(n_layers)]
+                self.ev_free = [torch.cuda.Event() for _ in range(n_layers)]
+                self.ev_pref = torch.cuda.Event()
+                self._pref = self._pref_plan = None    # graph mode: tokens / plan of the copies queued for the next step
+                self.overlap_prefetch = True   # queue those copies inside the CPU lm_head (False: after it; A/B)
+                self.host_bytes = self.kv_host.nbytes
+                self.kv_bytes = self.kv_slot.nbytes
+            else:
+                self.kv = [new_q8_cache(max_cache_len, self.n_kv, CUDA_DEVICE) for _ in range(n_layers)]
+                self.mirror = [0] * n_layers
+                self.kv_bytes = sum(t.nbytes for t in self.kv)
             kc = getattr(model, "kv_key_center", None)
-            self.kmu = [None if kc is None else kc[i] for i in range(len(model.model.layers))]
+            self.kmu = [None if kc is None else kc[i] for i in range(n_layers)]
+        else:
+            shape = (1, self.n_kv, max_cache_len, self.head_dim)
+            self.k = [torch.zeros(shape, **kw) for _ in range(n_layers)]
+            self.v = [torch.zeros(shape, **kw) for _ in range(n_layers)]
+            self.kv_bytes = 2 * sum(t.nbytes for t in self.k)
         self.inp = torch.zeros(1, 1, cfg.hidden_size, **kw)
         self.out = torch.zeros(1, 1, cfg.hidden_size, **kw)
         self.pos = torch.zeros(1, dtype=torch.long, device=CUDA_DEVICE)
         self.pos_ids = self.pos.view(1, 1)
         self.slots = torch.arange(max_cache_len, device=CUDA_DEVICE)
         self.attn_ws = DecodeAttnWorkspace(cfg.num_attention_heads, max_cache_len, CUDA_DEVICE)
-        self.kv_bytes = 2 * len(self.k) * (self.k[0].nbytes + (self.ks[0].nbytes if self.q8 else 0))
+        self._fetch_nodes = None          # graph mode + offload: memcpy node per layer 2..35, in layer order
         if mode == "graph":
             self._capture()
 
@@ -245,19 +306,108 @@ class NF4Decoder:
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
         return q, k, v
 
+    # --- pinned-RAM cache: copy-stream prefetch of one layer's filled slots into its GPU slot ---
+    def _fork_fetch(self):
+        """Copy stream starts after everything already queued on the compute stream (slots are free)."""
+        self.copy_stream.wait_stream(torch.cuda.current_stream())
+
+    def _fetch(self, i, n_tok):
+        """Slots 0..n_tok-1 of layer i: host block -> GPU slot i & 1, on the copy stream; waits until layer i - 2
+        (the slot's previous user) finished its attention. Records ev_copied[i]."""
+        cs = self.copy_stream
+        with torch.cuda.stream(cs):
+            if i >= 2:
+                cs.wait_event(self.ev_free[i - 2])
+            if n_tok > 0:
+                get_offload_ext().memcpy_async(self.kv[i].data_ptr(), self.host_src[i], n_tok * self.rec, H2D)
+            self.ev_copied[i].record(cs)
+
+    def _join_fetch(self):
+        torch.cuda.current_stream().wait_stream(self.copy_stream)
+
+    PLAN_STEP = 512                         # decode pool capacity granularity (tokens)
+
+    def _plan(self, n_slots):
+        """Decode pool layout for a step that needs slots 0..n_slots-1: (S, R) = capacity S >= n_slots (multiple of
+        PLAN_STEP), layers 0..R-1 resident in their own S-slot regions, the rest alternating between 2 regions.
+        R = pool / S - 2: 34 layers at <= 512 tokens, 14 at 2K, 6 at 4K, 2 at 8K, 0 at 16K (pool = 2 x max_cache_len)."""
+        S = min(self.max_cache_len, -(-n_slots // self.PLAN_STEP) * self.PLAN_STEP)
+        R = max(0, min(len(self.kv) - 2, self.kv_pool.numel() // (S * self.rec) - 2))
+        return S, R
+
+    def _base(self, plan, i):
+        S, R = plan
+        j = i if i < R else R + ((i - R) & 1)
+        return self.kv_pool.data_ptr() + j * S * self.rec
+
+    def _prefetch_next(self, n_tok):
+        """Graph mode, before the replay that writes slot n_tok: on the copy stream, slots 0..n_tok-1 of the two
+        first rotating layers (R, R + 1) and, if the resident regions do not hold exactly those tokens under this
+        plan, of the resident layers 0..R-1. step() queues this right after the lm_head's D2H, so it runs while
+        the CPU computes the logits; the replay waits on ev_pref."""
+        plan = self._plan(n_tok + 1)
+        S, R = plan
+        layers = [] if (self._res_plan == plan and self._res_valid == n_tok) else list(range(R))
+        layers += [i for i in (R, R + 1) if i < len(self.kv)]
+        self._fork_fetch()
+        cs = self.copy_stream
+        with torch.cuda.stream(cs):
+            if n_tok > 0:
+                for i in layers:
+                    get_offload_ext().memcpy_async(self._base(plan, i), self.host_src[i], n_tok * self.rec, H2D)
+            self.ev_pref.record(cs)
+        self._res_plan, self._res_valid = plan, n_tok
+        self._pref, self._pref_plan = n_tok, plan
+
+    def _apply_plan(self, p, plan):
+        """Point the graph at `plan` for the replay that writes slot p: pointer table (when the plan changed) and
+        the memcpy nodes of layers 2..35 (re-pointed / resized every step: layers already in place copy one
+        record, the same bytes again, since a node cannot copy 0 bytes)."""
+        S, R = plan
+        if plan != self._plan_cur:
+            self.kv_ptr.copy_(torch.tensor([self._base(plan, i) for i in range(len(self.kv))], dtype=torch.int64))
+            self._plan_cur = plan
+        nodes = self._fetch_nodes
+        sizes = [(1 if i < R + 2 else max(1, p)) * self.rec for i in range(2, len(self.kv))]
+        get_offload_ext().set_memcpy_sizes(self._exec, [n[0] for n in nodes],
+                                           [self._base(plan, i) for i in range(2, len(self.kv))],
+                                           [n[2] for n in nodes], sizes, H2D)
+
     # --- one decode step for the token in self.inp at position self.pos (attends to slots 0..pos) ---
-    def _body(self):
+    def _body(self, fetch_tokens=0, prefetched=False):
+        """fetch_tokens (offload): slots copied per layer = tokens already cached (eager: self.seq_len; graph capture:
+        a placeholder, re-pointed / resized before every replay). prefetched (graph mode): layers 0 and 1 are in
+        place before the replay (_prefetch_next); layers 2..35 are copied here, and the kernels read each layer's
+        cache address from the pointer table kv_ptr, so _apply_plan can move layers between replays."""
         m = self.model.model
         h = self.inp
         cos, sin = m.rotary_emb(h, self.pos_ids)
+        n_layers = len(m.layers)
+        first = 2 if prefetched else 0                 # first layer copied inside the body
+        use_ptr = self.offload and prefetched
+        if self.offload:
+            self._fork_fetch()
+            if first == 0:
+                self._fetch(0, fetch_tokens)
         for i, layer in enumerate(m.layers):
             a = layer.self_attn
+            if self.offload and first <= i + 1 < n_layers:
+                self._fetch(i + 1, fetch_tokens)
             residual = h
             q, k, v = self._qkv(a, layer.input_layernorm(h), 1, cos, sin)
             if self.q8:
-                kv_store_q8(k, v, self.k[i], self.ks[i], self.v[i], self.vs[i], self.pos, self.kmu[i], True)
-                o = decode_attention(q, self.k[i], self.v[i], self.pos, self.attn_ws, a.scaling,
-                                     self.ks[i], self.vs[i], rot_q=True)                        # [heads, d]
+                if self.offload and i >= first:
+                    torch.cuda.current_stream().wait_event(self.ev_copied[i])
+                if use_ptr:
+                    ptr = self.kv_ptr[i:i + 1]
+                    kv_store_q8_ptr(k, v, ptr, self.pos, self.kmu[i], True, self.mirror[i])
+                    o = decode_attention_q8_ptr(q, ptr, self.max_cache_len, self.n_kv, self.pos, self.attn_ws,
+                                                a.scaling, rot_q=True)                                 # [heads, d]
+                else:
+                    kv_store_q8(k, v, self.kv[i], self.pos, self.kmu[i], True, self.mirror[i])
+                    o = decode_attention_q8(q, self.kv[i], self.pos, self.attn_ws, a.scaling, rot_q=True)
+                if self.offload:
+                    self.ev_free[i].record()
             else:
                 self.k[i].index_copy_(2, self.pos, k)
                 self.v[i].index_copy_(2, self.pos, v)
@@ -266,6 +416,8 @@ class NF4Decoder:
             residual = h
             h = residual + layer.mlp(layer.post_attention_layernorm(h))
         self.out.copy_(m.norm(h))
+        if self.offload:
+            self._join_fetch()
 
     @torch.no_grad()
     def _capture(self):
@@ -274,15 +426,27 @@ class NF4Decoder:
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):          # warm-up: NF4 smem attributes, allocator
             for _ in range(2):
-                self._body()
+                self._body(fetch_tokens=1, prefetched=True)
         torch.cuda.current_stream().wait_stream(side)
         torch.cuda.synchronize()
-        self.graph = torch.cuda.CUDAGraph()
+        self.graph = torch.cuda.CUDAGraph(keep_graph=self.offload)
         with torch.cuda.graph(self.graph):
-            self._body()
+            # memcpy nodes (layers 2..35) captured full-size, resized before each replay
+            self._body(fetch_tokens=self.max_cache_len, prefetched=True)
+        if self.offload:
+            self.graph.instantiate()
+            ext = get_offload_ext()
+            nodes = [n for n in ext.graph_memcpy_nodes(int(self.graph.raw_cuda_graph())) if n[4] == H2D]
+            by_src = {n[2]: n for n in nodes}
+            srcs = self.host_src[2:]
+            assert len(nodes) == len(srcs) and all(s in by_src for s in srcs), \
+                f"expected one H2D memcpy node per layer 2..{len(self.host_src) - 1}, got {len(nodes)}"
+            self._fetch_nodes = [(by_src[s][0], by_src[s][1], s) for s in srcs]
+            self._exec = int(self.graph.raw_cuda_graph_exec())
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         self.capture_s = time.perf_counter() - t0
+
 
     def _embed(self, ids_cpu):
         return self.model.model.embed_tokens(ids_cpu)
@@ -295,11 +459,12 @@ class NF4Decoder:
         of fp32 copies of the whole cache)."""
         r_, d = self.n_rep, self.head_dim
         qg = q.unflatten(1, (self.n_kv, r_))                                     # [1, kv, rep, n, d] fp16 view
+        kq, vq, ks, vs = q8_views(self.kv[i][:e], self.n_kv)                     # [e, kv, d] int8 / [e, kv] fp16
         o = torch.empty_like(q)
         with sdpa_kernel([SDPBackend.MATH]):
             if e <= self.Q8_PER_HEAD_FROM:
-                kd = dequantize_kv(self.k[i][:, :, :e], self.ks[i][:, :, :e])          # [1, kv, e, d] fp32
-                vd = dequantize_kv(self.v[i][:, :, :e], self.vs[i][:, :, :e])
+                kd = dequantize_kv(kq, ks).transpose(0, 1).unsqueeze(0).contiguous()   # [1, kv, e, d] fp32
+                vd = dequantize_kv(vq, vs).transpose(0, 1).unsqueeze(0).contiguous()
                 rows = max(16, self.PREFILL_SCORE_BUDGET // (self.n_kv * r_ * e))
                 for r in range(0, n, rows):
                     rb = min(rows, n - r)
@@ -310,8 +475,8 @@ class NF4Decoder:
                 return o
             rows = max(16, self.Q8_SCORE_BUDGET // (r_ * e))
             for h in range(self.n_kv):
-                kd = dequantize_kv(self.k[i][:, h:h + 1, :e], self.ks[i][:, h:h + 1, :e])   # [1, 1, e, d] fp32
-                vd = dequantize_kv(self.v[i][:, h:h + 1, :e], self.vs[i][:, h:h + 1, :e])
+                kd = dequantize_kv(kq[:, h], ks[:, h]).contiguous().view(1, 1, e, d)     # [1, 1, e, d] fp32
+                vd = dequantize_kv(vq[:, h], vs[:, h]).contiguous().view(1, 1, e, d)
                 for r in range(0, n, rows):
                     rb = min(rows, n - r)
                     qb = fwht128(qg[:, h, :, r:r + rb].float()).reshape(1, 1, r_ * rb, d)
@@ -328,6 +493,8 @@ class NF4Decoder:
         m = self.model.model
         t_total = ids.shape[1]
         outs = []
+        if self.offload:                       # the chunks below reuse the pool as 2 max_cache_len slots
+            self._pref, self._res_plan, self._res_valid = None, None, 0
         for s in range(start, t_total, self.PREFILL_CHUNK):
             e = min(t_total, s + self.PREFILL_CHUNK)
             n = e - s
@@ -337,13 +504,22 @@ class NF4Decoder:
             mask = (self.slots[:e].view(1, e) <= pos.view(n, 1)).view(1, 1, n, e)
             rows = max(16, self.PREFILL_SCORE_BUDGET // (self.n_kv * self.n_rep * e))
             start = pos[:1]
+            if self.offload:                   # earlier chunks' slots 0..s-1 come from the host block
+                self._fork_fetch()
+                self._fetch(0, s)
             for i, layer in enumerate(m.layers):
                 a = layer.self_attn
+                if self.offload and i + 1 < len(m.layers):
+                    self._fetch(i + 1, s)
                 residual = h
                 q, k, v = self._qkv(a, layer.input_layernorm(h), n, cos, sin)
                 if self.q8:
-                    kv_store_q8(k, v, self.k[i], self.ks[i], self.v[i], self.vs[i], start, self.kmu[i], True)
+                    if self.offload:
+                        torch.cuda.current_stream().wait_event(self.ev_copied[i])
+                    kv_store_q8(k, v, self.kv[i], start, self.kmu[i], True, self.mirror[i])
                     o = self._attend_q8(i, q, e, n, mask, a.scaling)
+                    if self.offload:
+                        self.ev_free[i].record()
                 else:
                     self.k[i][:, :, s:e].copy_(k)
                     self.v[i][:, :, s:e].copy_(v)
@@ -358,6 +534,8 @@ class NF4Decoder:
                 h = residual + a.o_proj(o.transpose(1, 2).reshape(1, n, -1))
                 residual = h
                 h = residual + layer.mlp(layer.post_attention_layernorm(h))
+            if self.offload:
+                self._join_fetch()
             if all_positions:
                 outs.append(m.norm(h))
             if e < t_total and e >= 1024:
@@ -415,34 +593,78 @@ class NF4Decoder:
             raise RuntimeError(f"static KV cache full ({self.max_cache_len} tokens); raise --max-cache-len")
         self.inp.copy_(self._embed(ids))
         self.pos.fill_(p)
-        if self.mode == "graph":
-            self.graph.replay()
+        head = self.model.lm_head
+        prefetch = self.offload and self.mode == "graph"
+        if self.mode != "graph":
+            self._body(fetch_tokens=p)
         else:
-            self._body()
+            if prefetch:
+                if self._pref != p:             # first step after a prefill (or seq_len moved): not queued yet
+                    self._prefetch_next(p)
+                torch.cuda.current_stream().wait_event(self.ev_pref)
+                self._apply_plan(p, self._pref_plan)
+            self.graph.replay()
         self.seq_len = p + 1
-        return self.model.lm_head(self.out)[:, -1, :]
+        if not prefetch:
+            return head(self.out)[:, -1, :]
+        self._pref = None                       # the replay reused the rotating slots
+        self._res_valid = p + 1                 # resident layers now hold slots 0..p
+        nxt = (lambda: self._prefetch_next(p + 1)) if p + 1 < self.max_cache_len else (lambda: None)
+        if not (self.overlap_prefetch and hasattr(head, "after_d2h")):   # FP16 / CUDA head: prefetch after it
+            logits = head(self.out)[:, -1, :]
+            nxt()
+            return logits
+        head.after_d2h = nxt                    # TwoStageCPUHead: queue it while the CPU computes the logits
+        try:
+            return head(self.out)[:, -1, :]
+        finally:
+            head.after_d2h = None
 
     def free(self):
+        torch.cuda.synchronize()
         self.graph = None
-        for name in ("k", "v", "ks", "vs", "kmu", "inp", "out", "cache", "attn_ws"):
+        for name in ("k", "v", "kv", "kv_slot", "kv_pool", "kv_ptr", "kv_host", "kmu", "inp", "out", "cache", "attn_ws"):
             if hasattr(self, name):
                 setattr(self, name, None)
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
 
-def build_decoder(model, max_cache_len=None, cuda_graph=True, verbose=True, kv_dtype=DEFAULT_KV_DTYPE):
-    dec = NF4Decoder(model, max_cache_len, "graph" if cuda_graph else "dynamic", kv_dtype=kv_dtype)
+def build_decoder(model, max_cache_len=None, cuda_graph=True, verbose=True, kv_dtype=DEFAULT_KV_DTYPE,
+                  kv_offload=None):
+    dec = NF4Decoder(model, max_cache_len, "graph" if cuda_graph else "dynamic", kv_dtype=kv_dtype,
+                     kv_offload=kv_offload if cuda_graph else "none")
     if verbose:
         if cuda_graph:
+            where = (f"pinned RAM {dec.host_bytes / 1024 ** 2:.0f} MiB + 2 GPU layer slots "
+                     f"{dec.kv_bytes / 1024 ** 2:.0f} MiB" if dec.offload else f"{dec.kv_bytes / 1024 ** 2:.0f} MiB")
             print(f"[decode] CUDA graph: static {'INT8 (Q8)' if dec.q8 else 'FP16'} KV cache {dec.max_cache_len} tokens "
-                  f"({dec.kv_bytes / 1024 ** 2:.0f} MiB), "
+                  f"({where}), "
                   f"captured in {dec.capture_s:.1f}s; "
                   f"VRAM allocated {torch.cuda.memory_allocated() / 1024 ** 3:.2f} GiB, "
                   f"reserved {torch.cuda.memory_reserved() / 1024 ** 3:.2f} GiB")
         else:
             print("[decode] eager DynamicCache path (--no-cuda-graph)")
     return dec
+
+
+def add_kv_args(ap):
+    """--max-ctx / --max-cache-len, --kv-offload, --kv-fp16 (shared by run_qwen3_nf4.py, eval_nf4.py, the server)."""
+    ap.add_argument("--max-ctx", "--max-cache-len", dest="max_cache_len", type=int, default=None,
+                    help=f"KV cache slots (prompt + generated tokens), multiple of 64, <= {MAX_CTX_LIMIT}; default "
+                         f"{DEFAULT_MAX_CTX_PINNED} (Q8, --kv-offload pinned) / {DEFAULT_MAX_CACHE_LEN} (Q8, none) / "
+                         f"{DEFAULT_MAX_CACHE_LEN_FP16} (--kv-fp16)")
+    ap.add_argument("--kv-offload", choices=["none", "pinned"], default=None,
+                    help=f"Q8 cache in pinned host RAM, streamed one layer ahead (pinned) or all on the GPU (none); "
+                         f"default {DEFAULT_KV_OFFLOAD} (none with --kv-fp16)")
+    ap.add_argument("--kv-fp16", action="store_true", help="FP16 static KV cache instead of INT8 (Q8), all on the GPU")
+
+
+def kv_kwargs(args):
+    if args.kv_fp16:
+        assert args.kv_offload in (None, "none"), "--kv-fp16 has no pinned-RAM mode"
+        return {"kv_dtype": "fp16", "kv_offload": "none"}
+    return {"kv_dtype": "q8", "kv_offload": args.kv_offload}
 
 
 def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization compresses large language models by",
@@ -523,10 +745,7 @@ if __name__ == "__main__":
     ap.add_argument("--top-p", type=float, default=0.9)
     ap.add_argument("--repetition-penalty", type=float, default=1.18)
     ap.add_argument("--lm-head-cuda", action="store_true")
-    ap.add_argument("--max-cache-len", type=int, default=None,
-                    help=f"static KV cache slots (prompt + generated tokens), multiple of 64; default "
-                         f"{DEFAULT_MAX_CACHE_LEN} (Q8) / {DEFAULT_MAX_CACHE_LEN_FP16} (--kv-fp16)")
-    ap.add_argument("--kv-fp16", action="store_true", help="FP16 static KV cache instead of INT8 (Q8)")
+    add_kv_args(ap)
     ap.add_argument("--no-tc-prefill", action="store_true", help="CUDA-core NF4 prefill (no tensor-core GEMM path)")
     ap.add_argument("--no-cuda-graph", action="store_true", help="eager DynamicCache decode (pre-graph path)")
     ap.add_argument("--fp16-head", action="store_true", help="plain FP16 CPU lm_head (no INT8 scout)")
@@ -538,7 +757,6 @@ if __name__ == "__main__":
         set_prefill_tc(enabled=False)
     model, tok = load_nf4_model(args.checkpoint_dir, lm_head_cuda=args.lm_head_cuda, fp16_head=args.fp16_head,
                                 head_topk=args.head_topk, head_guard=args.head_guard)
-    dec = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph,
-                        kv_dtype="fp16" if args.kv_fp16 else "q8")
+    dec = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph, **kv_kwargs(args))
     generate(model, tok, dec, prompt=args.prompt, max_new_tokens=args.max_new_tokens,
              temperature=args.temperature, top_p=args.top_p, repetition_penalty=args.repetition_penalty)

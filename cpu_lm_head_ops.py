@@ -79,6 +79,9 @@ class TwoStageCPUHead(nn.Module):
         self.out16 = torch.empty(v, dtype=torch.float16, pin_memory=self.pinned)
         self.h_cpu = torch.empty(1, weight.shape[1], dtype=torch.float16, pin_memory=self.pinned)
         self.copied = torch.cuda.Event() if self.pinned else None
+        # called right after the hidden state reached the CPU, before the ~17 ms CPU GEMV: the pinned-RAM KV cache
+        # queues the next step's first two layer copies there (the GPU is idle and its single copy engine free)
+        self.after_d2h = None
         self.stats = {"calls": 0, "fallbacks": 0, "d2h_ms": 0.0, "scout_ms": 0.0, "rescore_ms": 0.0, "total_ms": 0.0}
 
     def scout(self, h16, k=0, out16=None):
@@ -102,6 +105,8 @@ class TwoStageCPUHead(nn.Module):
             self.copied.synchronize()                         # previous H2D of out16 / D2H into h_cpu finished
         h16 = self.h_cpu
         h16.copy_(hidden_states.reshape(1, -1))               # D2H (synchronous for the default stream)
+        if self.after_d2h is not None:
+            self.after_d2h()
         t1 = time.perf_counter()
         approx, idx, (mx, _, s_tail) = self.scout(h16, self.topk, self.out16)   # Stage A + top-K + fp16 copy
         t3 = time.perf_counter()

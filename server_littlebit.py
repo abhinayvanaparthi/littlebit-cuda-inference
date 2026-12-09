@@ -1,7 +1,7 @@
 """
 server_littlebit.py - Little Bit web chat server (Phase 3). Default backend: Stage 4 Qwen3-8B
-(./qwen3-8b-nf4-hadamard: randomized Hadamard + NF4 G128, Q8 KV cache with 2560 tokens of context, tensor-core
-prefill, CUDA-graph decode, two-stage CPU lm_head). Fallback: the legacy LittleBit 0.55 bpw model
+(./qwen3-8b-nf4-hadamard: randomized Hadamard + NF4 G128, Q8 KV cache in pinned host RAM with 16,384 tokens of
+context (--kv-offload none: all on the GPU, 2,560), tensor-core prefill, CUDA-graph decode, two-stage CPU lm_head). Fallback: the legacy LittleBit 0.55 bpw model
 (littlebit_legacy.py), switchable from the UI (full unload + load, one model on the GPU at a time).
 
 Endpoints
@@ -25,7 +25,8 @@ drops the oldest exchanges until prompt + max_new_tokens fits the context window
 the KV cache of the longest token prefix shared with the previous request (exact: KV at a position depends only on
 the tokens up to it), so a new turn only prefills the new tokens. All GPU work runs on one worker thread.
 
-Run:  .\\run_with_msvc.bat server_littlebit.py [--backend stage4|littlebit] [--port 8000] [--max-cache-len 2560]
+Run:  .\\run_with_msvc.bat server_littlebit.py [--backend stage4|littlebit] [--port 8000] [--max-ctx 16384]
+                                          [--kv-offload pinned|none]
 """
 from __future__ import annotations
 
@@ -67,8 +68,8 @@ class Stage4Backend:
     label = "Qwen3-8B Stage 4 (Hadamard + NF4 G128)"
     reuse = True                                   # NF4Decoder.prefill(start=...) continues a cached prefix
 
-    def __init__(self, checkpoint_dir, max_cache_len=None):
-        self.ckpt, self.req_len = checkpoint_dir, max_cache_len
+    def __init__(self, checkpoint_dir, max_cache_len=None, kv_offload=None):
+        self.ckpt, self.req_len, self.kv_offload = checkpoint_dir, max_cache_len, kv_offload
 
     @staticmethod
     def available(checkpoint_dir):
@@ -77,10 +78,13 @@ class Stage4Backend:
     def load(self):
         from run_qwen3_nf4 import build_decoder, load_nf4_model
         self.model, self.tokenizer = load_nf4_model(self.ckpt)
-        self.decoder = build_decoder(self.model, self.req_len, cuda_graph=True, kv_dtype="q8")
+        self.decoder = build_decoder(self.model, self.req_len, cuda_graph=True, kv_dtype="q8",
+                                     kv_offload=self.kv_offload)
         self.capacity = self.decoder.capacity
         self.decoder.prefill(torch.arange(1000, 1040).view(1, -1))       # warm-up: tensor-core prefill path
-        self.detail = (f"Q8 KV cache {self.capacity} · tensor-core prefill · CUDA-graph decode · two-stage CPU lm_head")
+        where = (f"pinned RAM {self.decoder.host_bytes / MIB:,.0f} MiB" if self.decoder.offload else "on the GPU")
+        self.detail = (f"Q8 KV cache {self.capacity} ({where}) · tensor-core prefill · CUDA-graph decode · "
+                       f"two-stage CPU lm_head")
 
     def prefill(self, ids, start=0):
         return self.decoder.prefill(torch.tensor([ids]), start=start)
@@ -95,7 +99,7 @@ class Stage4Backend:
 
 def make_backend(name, args):
     if name == "stage4":
-        return Stage4Backend(args.checkpoint_dir, args.max_cache_len)
+        return Stage4Backend(args.checkpoint_dir, args.max_cache_len, args.kv_offload)
     from littlebit_legacy import LittleBitBackend
     return LittleBitBackend()
 
@@ -438,7 +442,10 @@ def main():
     ap = argparse.ArgumentParser(description="Little Bit chat server")
     ap.add_argument("--backend", default="stage4", choices=["stage4", "littlebit"])
     ap.add_argument("--checkpoint-dir", default="./qwen3-8b-nf4-hadamard")
-    ap.add_argument("--max-cache-len", type=int, default=None, help="Stage 4 context (default 2560, Q8 KV cache)")
+    ap.add_argument("--max-ctx", "--max-cache-len", dest="max_cache_len", type=int, default=None,
+                    help="Stage 4 context, multiple of 64, <= 32768 (default 16384 with --kv-offload pinned, 2560 with none)")
+    ap.add_argument("--kv-offload", choices=["pinned", "none"], default=None,
+                    help="Q8 KV cache in pinned host RAM streamed per layer (default) or all on the GPU")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ARGS = ap.parse_args()

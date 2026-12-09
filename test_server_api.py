@@ -76,7 +76,8 @@ def main():
     html, ctype = get("/")
     print(f"[1] backend {info['backend']} | {info['detail']} | capacity {info['capacity']} | "
           f"VRAM allocated {info['vram_allocated_mib']} MiB, device {info['vram_device_used_mib']} MiB")
-    check(info["status"] == "ready" and info["backend"] == "stage4" and info["capacity"] == 2560, "Stage 4 ready, 2560 ctx")
+    check(info["status"] == "ready" and info["backend"] == "stage4" and info["capacity"] == 16384
+          and "pinned RAM" in info["detail"], "Stage 4 ready, 16,384 ctx (pinned-RAM Q8 KV cache)")
     check("text/html" in ctype and "Thinking mode" in html, "UI served at /")
 
     q1 = "In two sentences, what is a GPU good for? End with one fitting emoji."
@@ -120,7 +121,8 @@ def main():
     for i in range(4):
         long_hist += [{"role": "user", "content": f"Note {i}: {filler}"}, {"role": "assistant", "content": f"Noted {i}."}]
     long_hist.append({"role": "user", "content": "Reply with the single word OK."})
-    ev5, _ = chat(long_hist, temperature=0, max_new_tokens=1024)
+    # ~2.4K prompt tokens + a reply budget of capacity - 1000 cannot fit: the oldest notes must go
+    ev5, _ = chat(long_hist, temperature=0, max_new_tokens=info["capacity"] - 1000)
     meta5, _, done5, _, a5 = summary(ev5)
     print(f"[6] oversize history: dropped {meta5['messages_dropped']} msgs, prompt {meta5['prompt_tokens']} + max new "
           f"{meta5['max_new_tokens']} <= {meta5['capacity']}; A: {a5.strip()!r}")

@@ -6,15 +6,14 @@ import argparse
 import time
 import torch
 from cuda_nf4_hadamard_ops import set_prefill_tc
-from run_qwen3_nf4 import DEFAULT_HEAD_GUARD, DEFAULT_HEAD_TOPK, build_decoder, load_nf4_model
+from run_qwen3_nf4 import DEFAULT_HEAD_GUARD, DEFAULT_HEAD_TOPK, add_kv_args, build_decoder, kv_kwargs, load_nf4_model
 from text_stream import TokenTextStream, console_utf8
 
 console_utf8()          # a cp1252 Windows console cannot print emoji / U+FFFD
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--checkpoint-dir", default="./qwen3-8b-nf4-hadamard")
-ap.add_argument("--max-cache-len", type=int, default=None, help="default 2560 (Q8 KV) / 1024 (--kv-fp16)")
-ap.add_argument("--kv-fp16", action="store_true", help="FP16 static KV cache instead of INT8 (Q8)")
+add_kv_args(ap)                       # --max-ctx / --max-cache-len, --kv-offload, --kv-fp16
 ap.add_argument("--no-tc-prefill", action="store_true", help="CUDA-core NF4 prefill instead of the tensor-core path")
 ap.add_argument("--no-cuda-graph", action="store_true")
 ap.add_argument("--fp16-head", action="store_true")
@@ -28,8 +27,7 @@ model, tokenizer = load_nf4_model(args.checkpoint_dir, fp16_head=args.fp16_head,
 model.eval()
 if args.no_tc_prefill:
     set_prefill_tc(enabled=False)
-decoder = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph,
-                        kv_dtype="fp16" if args.kv_fp16 else "q8")
+decoder = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph, **kv_kwargs(args))
 
 questions = [
     "Explain the difference between a CPU and a GPU in 3 short bullet points.",

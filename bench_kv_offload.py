@@ -1,0 +1,273 @@
+"""
+bench_kv_offload.py - gates for the pinned-RAM Q8 KV cache (run_qwen3_nf4.py --kv-offload pinned).
+
+--phase ref     run on the PRE-offload code (commit 77bf493, head-major all-GPU Q8 cache): for a 512-token held-out chat
+                passage and a 2,048-token wikitext-test passage: prefill logits, 64 greedy steps (tokens + logits of
+                every step) and the final hidden state of every prompt position -> logs/kv_offload_ref.pt
+--phase parity  the same for --kv-offload none (token-major all-GPU cache) and pinned; both vs the reference:
+                identical tokens, max |d logit|, KL(ref || x) over every logit row, hidden states bit-equal
+--phase speed   per context (512 / 2,048 / 4,096 / 8,192 / 15,360 by default): prefill tok/s, decode tok/s (64 greedy
+                steps after the prompt), torch peaks, Windows per-process counters sampled during the run.
+                Pinned RAM is counted by WDDM as Shared Usage, so spill = shared growth above the level measured right
+                after the decoder (and its pinned cache) was built.
+--phase niah    single needle, 5 depths (0 / 25 / 50 / 75 / 100 %) in a ~15,000-token wikitext-test haystack.
+
+Run:  .\\run_with_msvc.bat bench_kv_offload.py --phase ref|parity|speed|niah   -> logs/bench_kv_offload_<phase>.{log,json}
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+import torch
+
+from bench_nf4_graph import Tee, gpu_counters, torch_mem
+from calib_dataset import _wikitext_articles, load_calibration
+from run_qwen3_nf4 import NF4Decoder, load_nf4_model
+
+REF_PATH = "logs/kv_offload_ref.pt"
+STEPS = 64
+
+
+def gate_prompts(tok):
+    data = load_calibration(tok, verbose=False)
+    chat = [i for i, d in enumerate(data["heldout_domains"]) if d == "chat"][0]
+    text = "\n\n".join(_wikitext_articles("test"))
+    ids2k = torch.tensor([tok.encode(text[:40000], add_special_tokens=False)[:2048]])
+    return {"chat512": data["heldout"][chat:chat + 1].clone(), "wiki2048": ids2k}
+
+
+def make_decoder(model, cache_len, offload, mode="graph"):
+    if offload in (None, "head"):                            # pre-offload code (ref phase / speed baseline)
+        return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8")
+    return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", kv_offload=offload)
+
+
+@torch.no_grad()
+def run_gate(dec, ids):
+    out = {"ids": ids}
+    logits = [dec.prefill(ids).float().cpu()]
+    toks = []
+    for _ in range(STEPS):
+        t = int(logits[-1].argmax(-1))
+        toks.append(t)
+        logits.append(dec.step(t).float().cpu())
+    out["tokens"] = toks
+    out["logits"] = torch.cat(logits).half()                   # [STEPS + 1, vocab]
+    out["hidden"] = dec.prefill_hidden(ids).cpu()              # [1, T, hidden]
+    return out
+
+
+def kl_rows(ref, x):
+    lp, lq = torch.log_softmax(ref.float(), -1), torch.log_softmax(x.float(), -1)
+    return (lp.exp() * (lp - lq)).sum(-1)
+
+
+def phase_ref(args, model, tok, res):
+    ref = {}
+    for name, ids in gate_prompts(tok).items():
+        dec = make_decoder(model, 2560, None)
+        ref[name] = run_gate(dec, ids)
+        dec.free()
+        print(f"[ref] {name}: {ids.shape[1]} tokens, greedy {ref[name]['tokens'][:12]} ...")
+    torch.save(ref, REF_PATH)
+    res["ref"] = {k: {"tokens": v["tokens"]} for k, v in ref.items()}
+    print(f"[ref] -> {REF_PATH}")
+
+
+def phase_parity(args, model, tok, res):
+    ref = torch.load(REF_PATH)
+    for offload, C in (("none", 2560), ("pinned", args.max_ctx)):
+        for name, r in ref.items():
+            dec = make_decoder(model, C, offload)
+            x = run_gate(dec, r["ids"])
+            dec.free()
+            kl = kl_rows(r["logits"], x["logits"])
+            same_tok = x["tokens"] == r["tokens"]
+            d_logit = (x["logits"].float() - r["logits"].float()).abs().max().item()
+            hid_eq = torch.equal(x["hidden"], r["hidden"])
+            d_hid = (x["hidden"].float() - r["hidden"].float()).abs().max().item()
+            row = {"cache_len": C, "tokens_identical": same_tok, "max_abs_dlogit": d_logit,
+                   "kl_max": kl.max().item(), "kl_mean": kl.mean().item(), "hidden_bit_equal": hid_eq,
+                   "max_abs_dhidden": d_hid}
+            res.setdefault("parity", {}).setdefault(offload, {})[name] = row
+            print(f"[parity] {offload:<6} C={C:<5} {name:<8}: tokens identical {same_tok} ({STEPS} steps) | max|dlogit| "
+                  f"{d_logit:.3g} | KL max {kl.max().item():.3g} | prompt hidden states bit-equal {hid_eq} "
+                  f"(max |d| {d_hid:.3g})")
+    # decode across a pool re-plan (pinned: S 512 -> 1024, resident layers 34 -> 30 at slot 512): pinned vs none live
+    ids = ref["chat512"]["ids"][:, :480]
+    runs = {}
+    for offload, C in (("none", 2560), ("pinned", args.max_ctx)):
+        dec = make_decoder(model, C, offload)
+        runs[offload] = run_gate(dec, ids)
+        dec.free()
+    a, b = runs["none"], runs["pinned"]
+    row = {"tokens_identical": a["tokens"] == b["tokens"],
+           "max_abs_dlogit": (a["logits"].float() - b["logits"].float()).abs().max().item(),
+           "kl_max": kl_rows(a["logits"], b["logits"]).max().item()}
+    res.setdefault("parity", {})["replan480_pinned_vs_none"] = row
+    print(f"[parity] pinned vs none, 480-token prompt + {STEPS} steps across the 512-slot re-plan: tokens identical "
+          f"{row['tokens_identical']} | max|dlogit| {row['max_abs_dlogit']:.3g} | KL max {row['kl_max']:.3g}")
+
+
+class Sampler:
+    """Polls the per-process counters in a background thread while armed; keeps the maxima."""
+
+    def __init__(self):
+        self.on, self.stop, self.max_d, self.max_s, self.max_smi, self.n = False, False, 0.0, 0.0, 0.0, 0
+        self.smi_on = True     # nvidia-smi queries stall WDDM decode by ~1-2 tok/s: paused while decode is timed
+        threading.Thread(target=self.run, daemon=True).start()
+        threading.Thread(target=self.run_smi, daemon=True).start()
+
+    def run(self):
+        while not self.stop:
+            if self.on:
+                c = gpu_counters()
+                if self.on and "dedicated_mib" in c:
+                    self.max_d, self.max_s = max(self.max_d, c["dedicated_mib"]), max(self.max_s, c["shared_mib"])
+                    self.n += 1
+            time.sleep(0.2)
+
+    def run_smi(self):
+        """nvidia-smi memory.used (whole device) at ~4 Hz."""
+        while not self.stop:
+            if self.on and self.smi_on:
+                try:
+                    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                         capture_output=True, text=True, timeout=10).stdout
+                    self.max_smi = max(self.max_smi, float(out.strip().splitlines()[0]))
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(0.25)
+
+    def arm(self):
+        self.max_d = self.max_s = self.max_smi = 0.0
+        self.n = 0
+        self.on = True
+
+    def disarm(self):
+        time.sleep(1.0)
+        self.on = False
+        return self.max_d, self.max_s, self.n
+
+
+def long_ids(tok, n, offset=0):
+    text = "\n\n".join(_wikitext_articles("test"))
+    ids = tok.encode(text[offset:offset + n * 6], add_special_tokens=False)
+    assert len(ids) >= n, (len(ids), n)
+    return torch.tensor([ids[:n]])
+
+
+@torch.no_grad()
+def phase_speed(args, model, tok, res):
+    smp = Sampler()
+    out = res.setdefault("speed", {})
+    for offload in args.offloads:
+        C = args.max_ctx if offload == "pinned" else 2560
+        dec = make_decoder(model, C, offload)
+        dec.prefill(long_ids(tok, 600, offset=900000))           # warm-up (cuBLAS / TC prefill / allocator)
+        dec.step(0)
+        torch.cuda.synchronize()
+        time.sleep(1.5)
+        base = gpu_counters()
+        print(f"[speed] {offload} C={C}: after build {base} | {torch_mem()}")
+        for n in args.lens:
+            if n + STEPS > C:
+                print(f"[speed] {offload}: {n} tokens do not fit C={C}, skipped")
+                continue
+            ids = long_ids(tok, n)
+            torch.cuda.reset_peak_memory_stats()
+            smp.arm()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            logits = dec.prefill(ids)
+            torch.cuda.synchronize()
+            t_pre = time.perf_counter() - t0
+            t = int(logits.argmax(-1))
+            dec.step(t)                                         # first step (graph memcpy resize, warm caches)
+            torch.cuda.synchronize()
+            head = model.lm_head
+            if hasattr(head, "reset_stats"):
+                head.reset_stats()
+            smp.smi_on = False
+            time.sleep(0.5)
+            t0 = time.perf_counter()
+            for _ in range(STEPS - 1):
+                t = int(dec.step(t).argmax(-1))
+            torch.cuda.synchronize()
+            t_dec = time.perf_counter() - t0
+            smp.smi_on = True
+            hs = head.mean_stats() if hasattr(head, "mean_stats") else {}
+            max_d, max_s, ns = smp.disarm()
+            row = {"prefill_tok_s": round(n / t_pre, 1), "prefill_s": round(t_pre, 2),
+                   "decode_tok_s": round((STEPS - 1) / t_dec, 2), "decode_ms": round(t_dec / (STEPS - 1) * 1e3, 2),
+                   "head_ms": round(hs.get("total_ms", 0.0), 2), "head_fallbacks": hs.get("fallbacks"),
+                   "max_dedicated_mib": max_d, "max_nvidia_smi_mib": smp.max_smi,
+                   "max_shared_mib": max_s, "base_shared_mib": base.get("shared_mib"),
+                   "spill_mib": round(max_s - base.get("shared_mib", 0.0), 1), "samples": ns,
+                   "torch_peak_alloc_mib": round(torch.cuda.max_memory_allocated() / 2 ** 20),
+                   "torch_peak_reserved_mib": round(torch.cuda.max_memory_reserved() / 2 ** 20)}
+            out.setdefault(offload, {})[str(n)] = row
+            print(f"[speed] {offload:<6} {n:>6} tok: prefill {row['prefill_tok_s']:7.1f} tok/s ({t_pre:6.1f} s) | decode "
+                  f"{row['decode_tok_s']:5.2f} tok/s ({row['decode_ms']:.1f} ms: head {row['head_ms']:.1f}, "
+                  f"{row['head_fallbacks']} FP16 fallbacks) | max dedicated {max_d:7.1f} MiB (nvidia-smi "
+                  f"{smp.max_smi:.0f}) | shared {max_s:.1f} "
+                  f"(spill {row['spill_mib']:+.1f}) | torch peak {row['torch_peak_alloc_mib']} / "
+                  f"{row['torch_peak_reserved_mib']} MiB")
+            json.dump(res, open(args.json, "w"), indent=1)
+        dec.free()
+        del dec
+        torch.cuda.empty_cache()
+    smp.stop = True
+
+
+@torch.no_grad()
+def phase_niah(args, model, tok, res):
+    from shootout_kv_q4 import niah_cases
+    cases = [c for c in niah_cases(tok, args.niah_tokens, 5) if c["kind"] == "single"]
+    dec = make_decoder(model, args.max_ctx, "pinned")
+    rows, ok = [], 0
+    for c in cases:
+        ids = torch.tensor([c["prompt"]])
+        logits = dec.prefill(ids)
+        out = []
+        for _ in range(24):
+            t = int(logits.argmax(-1))
+            if t in (tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")):
+                break
+            out.append(t)
+            logits = dec.step(t)
+        text = tok.decode(out)
+        hit = str(c["number"]) in re.sub(r"[,\s]", "", text)
+        ok += hit
+        rows.append({"depth": c["depth"], "tokens": ids.shape[1], "number": c["number"], "answer": text, "pass": hit})
+        print(f"[niah] depth {c['depth']:.2f}: {ids.shape[1]} tokens, needle {c['number']} -> {text!r} "
+              f"{'PASS' if hit else 'FAIL'}")
+    res["niah"] = {"score": f"{ok}/{len(cases)}", "cases": rows}
+    print(f"[niah] {ok}/{len(cases)}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--phase", choices=["ref", "parity", "speed", "niah"], required=True)
+    ap.add_argument("--max-ctx", type=int, default=16384)
+    ap.add_argument("--offloads", nargs="+", default=["pinned", "none"])
+    ap.add_argument("--lens", type=int, nargs="+", default=[512, 2048, 4096, 8192, 15360])
+    ap.add_argument("--niah-tokens", type=int, default=15000)
+    args = ap.parse_args()
+    os.makedirs("logs", exist_ok=True)
+    sys.stdout = Tee(f"logs/bench_kv_offload_{args.phase}.log")
+    args.json = f"logs/bench_kv_offload_{args.phase}.json"
+    res = {"args": {k: v for k, v in vars(args).items() if k != "json"}}
+    model, tok = load_nf4_model(verbose=False)
+    {"ref": phase_ref, "parity": phase_parity, "speed": phase_speed, "niah": phase_niah}[args.phase](args, model, tok, res)
+    json.dump(res, open(args.json, "w"), indent=1)
+    print(f"[done] {args.json}")
+
+
+if __name__ == "__main__":
+    main()

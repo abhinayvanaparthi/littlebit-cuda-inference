@@ -50,9 +50,11 @@ try {
   await cdp('Page.navigate', { url: URL + '/' });
   await waitFor(`document.getElementById('status')?.textContent.includes('ready')`, 15000, 'page init');
   const init = await js(`({detail: document.getElementById('detail').textContent,
-    opts: [...document.querySelectorAll('#backend option')].map(o => o.textContent), ctx: document.getElementById('m-ctx').textContent})`);
+    opts: [...document.querySelectorAll('#backend option')].map(o => o.textContent), ctx: document.getElementById('m-ctx').textContent,
+    maxNew: +document.getElementById('max').max})`);
   console.log('[init]', JSON.stringify(init));
-  check(init.detail.includes('Q8 KV cache 2560') && init.opts.length === 2 && init.ctx.includes('2,560'), 'page initialised from /api/info');
+  check(init.detail.includes('Q8 KV cache 16384 (pinned RAM') && init.opts.length === 2 && init.ctx.includes('16,384') &&
+        init.maxNew === 8192, 'page initialised from /api/info (16,384-token pinned-RAM context, max new tokens up to 8,192)');
 
   const send = (text) => js(`(() => { const i = document.getElementById('input'); i.value = ${JSON.stringify(text)};
     document.getElementById('send').click(); return true; })()`);

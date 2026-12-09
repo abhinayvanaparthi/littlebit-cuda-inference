@@ -137,7 +137,7 @@
       <div class="slider"><div class="row"><span>Top-p</span><b id="v-topp"></b></div><input type="range" id="topp" min="0.05" max="1" step="0.05"></div>
       <div class="slider"><div class="row"><span>Top-k (0 = off)</span><b id="v-topk"></b></div><input type="range" id="topk" min="0" max="100" step="1"></div>
       <div class="slider"><div class="row"><span>Repetition penalty</span><b id="v-rep"></b></div><input type="range" id="rep" min="1" max="1.5" step="0.01"></div>
-      <div class="slider"><div class="row"><span>Max new tokens</span><b id="v-max"></b></div><input type="range" id="max" min="64" max="2048" step="64"></div>
+      <div class="slider"><div class="row"><span>Max new tokens</span><b id="v-max"></b></div><input type="range" id="max" min="64" max="8192" step="64"></div>
       <div class="note" id="preset-note"></div>
       <h3>System prompt</h3>
       <textarea id="system" placeholder="Optional, e.g. You are a concise assistant."></textarea>
@@ -191,6 +191,11 @@ async function refreshInfo() {
   sel.value = info.backend || 'stage4';
   $('detail').textContent = info.detail ? `${info.label} · ${info.detail}` : (info.status || '');
   capacity = info.capacity;
+  if (capacity) {                     // slider range follows the context window (16,384 by default, pinned-RAM KV)
+    const mx = $('max'), top = Math.max(64, Math.min(8192, Math.floor(capacity / 2 / 64) * 64));
+    mx.max = top;
+    if (+mx.value > top) { mx.value = top; showVal('max'); }
+  }
   if (!generating) setCtx(info.cached_tokens || 0, info.capacity);
   $('m-vram-s').textContent = info.vram_device_used_mib != null ? `GPU ${info.vram_device_used_mib} / ${info.vram_total_mib} MiB (nvidia-smi)` : '';
   if (info.status === 'ready') setStatus(info.busy ? 'busy' : 'ok', info.busy ? 'generating' : 'ready');
