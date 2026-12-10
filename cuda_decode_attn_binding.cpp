@@ -6,6 +6,11 @@
 
 extern "C" int decode_attn_num_splits(int max_len);
 extern "C" const void* decode_attn_q8_split_fn();
+extern "C" const void* decode_attn_q8_mq_split_fn(int mq);
+extern "C" size_t decode_attn_mq_ws_floats(int mq, int n_heads, int num_splits);
+extern "C" void launch_decode_attention_q8_mq(
+    const __half* q, const int64_t* pp, const int64_t* pos, const int64_t* vws, __half* out, int mq, int n_heads,
+    int n_kv, int grid_splits, float scale, int rot_q, cudaStream_t stream);
 extern "C" void launch_decode_attention(
     const __half* q, const void* K, const void* V, const int64_t* pos, float* part_m, float* part_l,
     float* part_acc, __half* out, int n_heads, int n_kv, int max_len, float scale, cudaStream_t stream);
@@ -153,7 +158,40 @@ static void kv_store_impl(torch::Tensor k_new, torch::Tensor v_new, uint8_t* cac
 int num_splits(int64_t max_len) { return decode_attn_num_splits((int)max_len); }
 int64_t q8_split_fn() { return (int64_t)(uintptr_t)decode_attn_q8_split_fn(); }
 
+// Multi-query verify attention (PROJECT_HANDOFF §4r): q [mq, n_heads, 128] fp16 at positions pos .. pos + mq - 1;
+// cache base read from ptr (int64[1]); vws (CUDA int64[2]) = {workspace float* address, partial stride num_splits}.
+// max_len only sizes the grid (>= the last query's live pieces; a graph may resize it). Returns out [mq, n_heads, 128].
+torch::Tensor decode_attention_q8_mq(torch::Tensor q, torch::Tensor ptr, int64_t max_len, int64_t n_kv,
+                                     torch::Tensor pos, torch::Tensor vws, double scale, bool rot_q)
+{
+    check_ptr(ptr);
+    TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kFloat16 && q.dim() == 3 && q.size(2) == 128,
+                "q must be CUDA fp16 [mq, n_heads, 128]");
+    const int mq = (int)q.size(0), n_heads = (int)q.size(1);
+    TORCH_CHECK(mq >= 2 && mq <= 8, "mq must be 2..8");
+    TORCH_CHECK(n_kv > 0 && n_heads == 4 * n_kv, "the multi-query kernel needs n_rep == 4");
+    TORCH_CHECK(pos.is_cuda() && pos.scalar_type() == torch::kInt64 && pos.numel() == 1, "pos must be int64[1] on device");
+    TORCH_CHECK(vws.is_cuda() && vws.scalar_type() == torch::kInt64 && vws.numel() == 2, "vws must be int64[2] on device");
+    TORCH_CHECK(max_len > 0 && max_len <= 32768, "max_len out of range");
+    auto qc = q.contiguous();
+    auto out = torch::empty({mq, n_heads, 128}, q.options());
+    launch_decode_attention_q8_mq(
+        reinterpret_cast<const __half*>(qc.data_ptr<at::Half>()), ptr.data_ptr<int64_t>(), pos.data_ptr<int64_t>(),
+        vws.data_ptr<int64_t>(), reinterpret_cast<__half*>(out.data_ptr<at::Half>()), mq, n_heads, (int)n_kv,
+        decode_attn_num_splits((int)max_len), (float)scale, rot_q ? 1 : 0, at::cuda::getCurrentCUDAStream());
+    return out;
+}
+
+int64_t q8_mq_split_fn(int64_t mq) { return (int64_t)(uintptr_t)decode_attn_q8_mq_split_fn((int)mq); }
+int64_t mq_ws_floats(int64_t mq, int64_t n_heads, int64_t num_splits)
+{
+    return (int64_t)decode_attn_mq_ws_floats((int)mq, (int)n_heads, (int)num_splits);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("decode_attention_q8_mq", &decode_attention_q8_mq, "multi-query (verify) q8 decode attention, per-query exact");
+    m.def("q8_mq_split_fn", &q8_mq_split_fn, "host stub address of the multi-query split kernel for mq queries");
+    m.def("mq_ws_floats", &mq_ws_floats, "multi-query attention workspace size in floats");
     m.def("decode_attention", &decode_attention, "fp32 GQA decode attention over a static fp16 KV cache",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("pos"), py::arg("part_m"), py::arg("part_l"),
           py::arg("part_acc"), py::arg("scale"));

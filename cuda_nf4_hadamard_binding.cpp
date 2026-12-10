@@ -7,6 +7,12 @@
 extern "C" void launch_nf4_hadamard_linear(
     const __half* X, const uint32_t* Wq, const __half* scales, const __half* signs, const float* lut,
     __half* Y, int M, int K, int n_out, int mode, cudaStream_t stream);
+extern "C" void launch_nf4_hadamard_linear_multi(
+    const __half* X, const uint32_t* Wq, const __half* scales, const __half* signs, const float* lut, float* xr,
+    __half* Y, int M, int K, int n_out, int mode, cudaStream_t stream);
+extern "C" int nf4_multi_workspace_floats(int M, int K);
+extern "C" void nf4_set_multi(int enabled);
+extern "C" int nf4_multi_enabled();
 
 static torch::Tensor aligned16(torch::Tensor t) {
     t = t.contiguous();
@@ -48,6 +54,19 @@ torch::Tensor nf4_hadamard_linear(torch::Tensor x, torch::Tensor qweight, torch:
     auto y = torch::empty(out_shape, x.options());
     if (M == 0) return y;
 
+    if (M >= 2 && M <= 8 && K <= 12288 && nf4_multi_enabled()) {
+        // multi-row GEMV (each weight read once for all M rows), row-exact vs the M = 1 GEMV
+        auto xr = torch::empty({(int64_t)nf4_multi_workspace_floats((int)M, (int)K)}, x.options().dtype(torch::kFloat32));
+        launch_nf4_hadamard_linear_multi(
+            reinterpret_cast<const __half*>(xc.data_ptr<at::Half>()),
+            reinterpret_cast<const uint32_t*>(wc.data_ptr<int32_t>()),
+            reinterpret_cast<const __half*>(sc.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(gc.data_ptr<at::Half>()),
+            lc.data_ptr<float>(), xr.data_ptr<float>(),
+            reinterpret_cast<__half*>(y.data_ptr<at::Half>()),
+            (int)M, (int)K, (int)n_out, (int)mode, at::cuda::getCurrentCUDAStream());
+        return y;
+    }
     launch_nf4_hadamard_linear(
         reinterpret_cast<const __half*>(xc.data_ptr<at::Half>()),
         reinterpret_cast<const uint32_t*>(wc.data_ptr<int32_t>()),
@@ -59,7 +78,10 @@ torch::Tensor nf4_hadamard_linear(torch::Tensor x, torch::Tensor qweight, torch:
     return y;
 }
 
+void set_multi(bool enabled) { nf4_set_multi(enabled ? 1 : 0); }
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("set_multi", &set_multi, "route M = 2..8 to the multi-row GEMV (default on) or the tiled kernels (A/B)");
     m.def("nf4_hadamard_linear", &nf4_hadamard_linear,
           "Fused randomized-Hadamard(128) + NF4 G=128 linear (mode 0 plain, mode 1 SwiGLU gate+up)");
 }

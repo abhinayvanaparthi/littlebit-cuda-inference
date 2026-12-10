@@ -76,6 +76,22 @@ def kv_store_q8_ptr(k, v, ptr, pos, k_center=None, rot_k=False, mirror_ptr=0):
     get_attn_ext().kv_store_q8_ptr(k, v, ptr, pos, k_center, rot_k, int(mirror_ptr))
 
 
+def decode_attention_q8_mq(q, ptr, max_len, n_kv, pos, vws, scale, rot_q=False):
+    """Verify attention: q [mq, heads, 128] at positions pos .. pos + mq - 1 (query m attends to slots 0 .. pos + m),
+    each query bit-identical to decode_attention_q8_ptr at its position. vws: CUDA int64[2] = (workspace address,
+    partial stride num_splits >= the last query's live pieces); workspace = mq_ws_floats(mq, heads, num_splits) fp32."""
+    return get_attn_ext().decode_attention_q8_mq(q, ptr, int(max_len), int(n_kv), pos, vws, float(scale), rot_q)
+
+
+def mq_ws_floats(mq, n_heads, num_splits):
+    return get_attn_ext().mq_ws_floats(int(mq), int(n_heads), int(num_splits))
+
+
+def q8_mq_split_fn(mq):
+    """Host stub address of the multi-query split kernel for mq queries (graph kernel-node lookup)."""
+    return get_attn_ext().q8_mq_split_fn(int(mq))
+
+
 def q8_split_fn():
     """Host stub address of the q8 split kernel: identifies its nodes in a captured CUDA graph."""
     return get_attn_ext().q8_split_fn()

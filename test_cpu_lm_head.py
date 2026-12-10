@@ -139,6 +139,48 @@ def main():
         print(f"  h{i}: max |z - a| / bound {ratio:.4f} (< 1); frequency order == token order {same_order}; split hook "
               f"identical + guess {split_ok}")
 
+    # ---- batched head (verify of drafted tokens): row m == forward(row m), every sampler, escalation included ----
+    print("\n[batch] forward_batch(H[M, D]) vs M x forward, per row bit-identical")
+    hb = torch.cat([hs[i % 4] * (1 + 0.05 * i) for i in range(8)]).half()
+    hb[3] = (hb[2].float() * 0.02).half()                 # a low-norm row: wide bounds -> escalation
+    oh.threads = 6
+    for spec, guard in (({}, None), ({"temperature": 0}, None), ({"temperature": 0.7, "top_k": 20}, None),
+                        ({"temperature": 0.6}, 0.01), ({"temperature": 0.6}, -1)):
+        oh.set_sampling(**spec)
+        oh.guard = guard
+        for m in (1, 2, 4, 5, 8):
+            ref, lv = [], []
+            for i in range(m):
+                ref.append(oh(hb[i].view(1, 1, d)).view(-1).clone())
+                lv.append(oh.last_level)
+            got = oh.forward_batch(hb[:m])
+            same = all(torch.equal(got[i], ref[i]) for i in range(m))
+            if oh.spec["k"] == 1 or guard == -1:              # tokens-only greedy path (escalated / full rows too)
+                k_save = oh.spec
+                oh.set_sampling(temperature=0)
+                g0 = oh.guard
+                ref_t = [int(torch.argmax(oh(hb[i].view(1, 1, d)).view(-1))) for i in range(m)]
+                same &= oh.forward_batch(hb[:m], logits=False) == ref_t
+                oh.spec, oh.guard = k_save, g0
+            ok &= same
+            if m == 8:
+                print(f"  {oh.mode_name():12s} guard {str(guard):5s} M=1,2,4,5,8 identical {same}; levels {lv}")
+    oh.set_sampling()
+    oh.guard = None
+    h_dev8 = hb.cuda()
+    oh.set_sampling(temperature=0)
+    for m in (1, 2, 4, 8):
+        hm = h_dev8[:m]
+        ms_b = bench(lambda: oh.forward_batch(hm), n=20)
+        ms_s = bench(lambda: [oh(hm[i].view(1, 1, d)) for i in range(m)], n=10)
+        print(f"  greedy M={m}: forward_batch {ms_b:6.2f} ms | {m} x forward {ms_s:6.2f} ms")
+    for m in (4, 8):
+        hfm = hb[:m].float()
+        outb = torch.empty(m, v, dtype=torch.float32)
+        ms = bench(lambda: ext.int8_gemv_batch(oh.q, oh.scale, hfm, outb, 0, oh.idx, None, -1, 6), n=20)
+        print(f"  scout-only batch M={m}: {ms:6.2f} ms")
+    oh.set_sampling()
+
     # ---- latency ----
     h16 = hs[1]
     hf = h16.reshape(-1).float()

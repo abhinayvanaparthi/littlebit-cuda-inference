@@ -57,9 +57,9 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEm
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from cpu_lm_head_ops import HEAD_ORDER_FILE, TwoStageCPUHead, load_head_order
-from cuda_decode_attn_ops import (DecodeAttnWorkspace, decode_attention, decode_attention_q8, decode_attention_q8_ptr,
-                                  dequantize_kv, fwht128, kv_store_q8, kv_store_q8_ptr, new_q8_cache, q8_rec_bytes,
-                                  q8_split_fn, q8_views)
+from cuda_decode_attn_ops import (DecodeAttnWorkspace, decode_attention, decode_attention_q8, decode_attention_q8_mq,
+                                  decode_attention_q8_ptr, dequantize_kv, fwht128, kv_store_q8, kv_store_q8_ptr,
+                                  mq_ws_floats, new_q8_cache, q8_mq_split_fn, q8_rec_bytes, q8_split_fn, q8_views)
 from cuda_kv_offload_ops import H2D, alloc_pinned, get_offload_ext
 from cuda_nf4_hadamard_ops import NF4HadamardLinear, NF4Qwen3Attention, NF4Qwen3MLP, get_ext, set_prefill_tc
 from run_qwen3_int2 import CPUEmbeddingWrapper, CPUHeadWrapper, sample_next_token
@@ -308,7 +308,8 @@ class NF4Decoder:
                                                           # the probes keep failing), then probe again
 
     def __init__(self, model, max_cache_len=None, mode="graph", kv_dtype=DEFAULT_KV_DTYPE, kv_offload=None,
-                 overlap_rows=None, prefill_attn=None, vram_budget_mib=None, kv_ring=None, attn_grid=None):
+                 overlap_rows=None, prefill_attn=None, vram_budget_mib=None, kv_ring=None, attn_grid=None,
+                 verify_m=()):
         assert mode in ("graph", "static", "dynamic"), mode
         self.prefill_attn = prefill_attn or DEFAULT_PREFILL_ATTN
         self.attn_grid = attn_grid or DEFAULT_ATTN_GRID
@@ -405,8 +406,11 @@ class NF4Decoder:
         self.attn_ws = DecodeAttnWorkspace(cfg.num_attention_heads, max_cache_len, CUDA_DEVICE)
         self._fetch_nodes = None          # graph mode + offload: memcpy node per layer 2..35, in layer order
         self._attn_nodes = None           # graph mode, q8, attn_grid "live": the 36 attention kernel nodes
+        self._verify, self._vpending = {}, None     # multi-token verify graphs by M (speculative decoding)
         if mode == "graph":
             self._capture()
+            for vm in sorted(set(int(x) for x in verify_m)):
+                self._capture_verify(vm)  # while the cache is empty: the warm-up writes slots 0 .. M - 1
 
     @property
     def capacity(self):
@@ -468,12 +472,23 @@ class NF4Decoder:
 
     def _prefetch_next(self, n_tok):
         """Graph mode, before the replay that writes slot n_tok: on the copy stream, slots 0..n_tok-1 of the two
-        first rotating layers (R, R + 1) and, if the resident regions do not hold exactly those tokens under this
-        plan, of the resident layers 0..R-1. step() queues this right after the lm_head's D2H, so it runs while
-        the CPU computes the logits; the replay waits on ev_pref."""
-        plan = self._plan(n_tok + 1)
+        first rotating layers (R, R + 1) and, if the resident regions do not hold those tokens under this plan, of
+        the resident layers 0..R-1. step() queues this right after the lm_head's D2H, so it runs while the CPU
+        computes the logits; the replay waits on ev_pref."""
+        self._prefetch(n_tok, self._plan(n_tok + 1))
+
+    def _pref_covers(self, p, need):
+        """The queued prefetch serves a replay writing slots from p under a plan of capacity >= need[0]: it copied at
+        least slots 0..p-1 (later slots are rewritten before they are read) under a plan at least that large (a
+        larger plan is as valid, with fewer resident layers; verify() queues one for either next launch)."""
+        return self._pref is not None and self._pref >= p and self._pref_plan[0] >= need[0]
+
+    def _prefetch(self, n_tok, plan):
+        """_prefetch_next under an explicit plan (capacity >= n_tok + the tokens of the next launch)."""
         S, R = plan
-        layers = [] if (self._res_plan == plan and self._res_valid == n_tok) else list(range(R))
+        # resident regions valid for slots 0..n_tok-1 under this plan (slots beyond are rewritten before any read)
+        refetch = not (self._res_plan == plan and self._res_valid >= n_tok)
+        layers = list(range(R)) if refetch else []
         layers += [i for i in (R, R + 1) if i < len(self.kv)]
         self._fork_fetch()
         cs = self.copy_stream
@@ -482,7 +497,8 @@ class NF4Decoder:
                 for i in layers:
                     get_offload_ext().memcpy_async(self._base(plan, i), self.host_src[i], n_tok * self.rec, H2D)
             self.ev_pref.record(cs)
-        self._res_plan, self._res_valid = plan, n_tok
+        if refetch:
+            self._res_plan, self._res_valid = plan, n_tok
         self._pref, self._pref_plan = n_tok, plan
 
     def _apply_plan(self, p, plan):
@@ -775,7 +791,7 @@ class NF4Decoder:
             self._body(fetch_tokens=p)
             return
         if self.offload:
-            if self._pref != p:                 # first step after a prefill (or a miss): not queued yet
+            if not self._pref_covers(p, self._plan(p + 1)):     # first step after a prefill (or a miss)
                 self._prefetch_next(p)
             torch.cuda.current_stream().wait_event(self.ev_pref)
             self._apply_plan(p, self._pref_plan)
@@ -810,6 +826,219 @@ class NF4Decoder:
             self._unwind(self._spec[0])
             self._spec = None
             self.spec_stats["dropped"] += 1
+
+    # --- multi-token verify (speculative decoding, PROJECT_HANDOFF §4r) ---
+    # verify(tokens) feeds M tokens at slots p .. p + M - 1 (p = seq_len) through one CUDA graph replay and returns the
+    # M final-norm hidden states; row i is bit-identical to the hidden state step() leaves after feeding tokens[i]
+    # behind tokens[:i]. Every op is row-exact against its M = 1 form: the NF4 multi-row GEMV (each weight block loaded
+    # once for all rows, per-row fp32 order of the M = 1 kernel), the multi-query Q8 attention (each KV tile read once,
+    # query m = the M = 1 kernel at position p + m), kv_store_q8 of M tokens (per-token quantization), and RMSNorm with
+    # its fp32 mean taken row by row in the M = 1 shape (_rownorm). commit(n) keeps the first n tokens.
+
+    def _rownorm(self, norm, x, M):
+        """Qwen3RMSNorm of x [1, M, ...] row by row: equal to norm(x[:, i:i + 1]) for every i. torch picks its reduce
+        configuration by shape (a [1, M, 4096] mean is not row-exact against [1, 1, 4096]), so each row's mean runs
+        in the M = 1 shape; the elementwise ops are shape-independent and run batched."""
+        xf = x.to(torch.float32)
+        sq = xf.pow(2)
+        var = torch.empty(sq.shape[:-1] + (1,), dtype=torch.float32, device=x.device)
+        for i in range(M):
+            torch.mean(sq[:, i:i + 1], -1, keepdim=True, out=var[:, i:i + 1])
+        return norm.weight * (xf * torch.rsqrt(var + norm.variance_epsilon)).to(x.dtype)
+
+    def _qkv_rows(self, a, x, M, cos, sin):
+        """_qkv for M rows with row-exact norms. x [1, M, hidden] -> q, k, v [1, heads, M, d]."""
+        q, k, v = a.qkv_proj(x).split([a.q_size, a.kv_size, a.kv_size], dim=-1)
+        q = self._rownorm(a.q_norm, q.reshape(1, M, -1, self.head_dim), M).transpose(1, 2)
+        k = self._rownorm(a.k_norm, k.reshape(1, M, -1, self.head_dim), M).transpose(1, 2)
+        v = v.reshape(1, M, -1, self.head_dim).transpose(1, 2)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        return q, k, v
+
+    def _body_verify(self, st, fetch_tokens):
+        """The decode body for st["M"] tokens at slots pos .. pos + M - 1. Pinned mode: rotating layers use a 2-slot
+        ring (regions R, R + 1, prefetched like step()'s first two), the multi-query workspace the third ring region
+        (_apply_verify_plan); layers 2..35 are copied here, the kernels read cache addresses from st["ptr"]."""
+        m = self.model.model
+        M = st["M"]
+        h = st["inp"]
+        pos_ids = (self.pos + st["ar"]).view(1, M)
+        cos, sin = m.rotary_emb(h, pos_ids)
+        n_layers = len(m.layers)
+        if self.offload:
+            self._fork_fetch()
+        for i, layer in enumerate(m.layers):
+            a = layer.self_attn
+            if self.offload and 2 <= i + 1 < n_layers:
+                self._fetch(i + 1, fetch_tokens, 2)
+            residual = h
+            q, k, v = self._qkv_rows(a, self._rownorm(layer.input_layernorm, h, M), M, cos, sin)
+            if self.offload and i >= 2:
+                torch.cuda.current_stream().wait_event(self.ev_copied[i])
+            ptr = st["ptr"][i:i + 1]
+            kv_store_q8_ptr(k, v, ptr, self.pos, self.kmu[i], True, self.mirror[i])
+            o = decode_attention_q8_mq(q.transpose(1, 2)[0], ptr, self.max_cache_len, self.n_kv, self.pos, st["vws"],
+                                       a.scaling, rot_q=True)                                        # [M, heads, d]
+            if self.offload:
+                self.ev_free[i].record()
+            h = residual + a.o_proj(o.reshape(1, M, -1))
+            residual = h
+            h = residual + layer.mlp(self._rownorm(layer.post_attention_layernorm, h, M))
+        st["gout"].copy_(self._rownorm(m.norm, h, M))
+        if self.offload:
+            self._join_fetch()
+
+    @torch.no_grad()
+    def _capture_verify(self, M):
+        """Verify graph for M tokens (2..8). Called at build, while the cache is empty (the warm-up writes slots
+        0 .. M - 1 of every layer)."""
+        assert self.mode == "graph" and self.q8 and 2 <= M <= 8, "verify needs the graph mode, the Q8 cache, 2 <= M <= 8"
+        t0 = time.perf_counter()
+        cfg = self.model.config
+        n = len(self.kv)
+        dev = CUDA_DEVICE
+        st = {"M": M, "inp": torch.zeros(1, M, cfg.hidden_size, dtype=torch.float16, device=dev),
+              "gout": torch.zeros(1, M, cfg.hidden_size, dtype=torch.float16, device=dev),
+              "ar": torch.arange(M, device=dev), "vws": torch.zeros(2, dtype=torch.long, device=dev),
+              "ptr": torch.tensor([t.data_ptr() for t in self.kv], dtype=torch.int64, device=dev),
+              "plan": None, "ws_cur": None, "grid": None}
+        ns_full = self.max_cache_len // 64
+        if self.offload:   # capture-time workspace (stride 1: only piece 0 is live at pos 0); replays use the pool
+            st["ws_tmp"] = torch.zeros(mq_ws_floats(M, cfg.num_attention_heads, 1), dtype=torch.float32, device=dev)
+            st["vws"].copy_(torch.tensor([st["ws_tmp"].data_ptr(), 1]))
+        else:              # all-GPU cache: own workspace with the full stride
+            st["ws"] = torch.zeros(mq_ws_floats(M, cfg.num_attention_heads, ns_full), dtype=torch.float32, device=dev)
+            st["vws"].copy_(torch.tensor([st["ws"].data_ptr(), ns_full]))
+        self.pos.zero_()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self._body_verify(st, 1)
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g):
+            self._body_verify(st, self.max_cache_len)
+        g.instantiate()
+        st["graph"], st["exec"] = g, int(g.raw_cuda_graph_exec())
+        ext = get_offload_ext()
+        nodes = ext.graph_kernel_nodes(int(g.raw_cuda_graph()), q8_mq_split_fn(M))
+        assert len(nodes) == n, f"expected one multi-query attention node per layer, got {len(nodes)}"
+        st["attn_nodes"], st["grid"] = nodes, ns_full
+        if self.offload:
+            mc = [x for x in ext.graph_memcpy_nodes(int(g.raw_cuda_graph())) if x[4] == H2D]
+            by_src = {x[2]: x for x in mc}
+            srcs = self.host_src[2:]
+            assert len(mc) == len(srcs) and all(x in by_src for x in srcs), \
+                f"verify graph: expected one H2D memcpy node per layer 2..{n - 1}, got {len(mc)}"
+            st["fetch_nodes"] = [(by_src[x][0], by_src[x][1], x) for x in srcs]
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        st["capture_s"] = time.perf_counter() - t0
+        self._verify[M] = st
+
+    @property
+    def verify_sizes(self):
+        """M values with a captured verify graph."""
+        return tuple(sorted(self._verify))
+
+    def _verify_ws(self, plan, M):
+        """Pinned mode: pool offset of the multi-query workspace under plan (the region after the ring-2 regions, or
+        after the resident layers when all are resident), or None if the pool has no room (verify unavailable)."""
+        S, R = plan
+        n = len(self.kv)
+        off = ((R + 2) if R < n else n) * S * self.rec
+        need = mq_ws_floats(M, self.model.config.num_attention_heads, S // 64) * 4
+        return off if off + need <= self.kv_pool.numel() else None
+
+    def can_verify(self, M):
+        """A verify of M tokens can run now (graph captured, room in the cache and, pinned, for the workspace)."""
+        p = self.seq_len
+        if M not in self._verify or self.mode != "graph" or p + M > self.max_cache_len:
+            return False
+        return not self.offload or self._verify_ws(self._plan(p + M), M) is not None
+
+    def _apply_verify_plan(self, st, p, plan):
+        """Point the verify graph at plan: pointer table (ring-2 mapping), workspace address / stride, memcpy nodes of
+        layers 2..35 (as _apply_plan), attention grid = S / 64 pieces (the partial stride)."""
+        S, R = plan
+        n = len(self.kv)
+        base = self.kv_pool.data_ptr()
+        ptrs = [base + (i if i < R else R + (i - R) % 2) * S * self.rec for i in range(n)]
+        if st["plan"] != plan:
+            st["ptr"].copy_(torch.tensor(ptrs, dtype=torch.int64))
+            st["plan"] = plan
+        ws = (base + self._verify_ws(plan, st["M"]), S // 64)
+        if st["ws_cur"] != ws:
+            st["vws"].copy_(torch.tensor(ws, dtype=torch.int64))
+            st["ws_cur"] = ws
+        sizes = [(1 if i < R + 2 else max(1, p)) * self.rec for i in range(2, n)]
+        get_offload_ext().set_memcpy_sizes(st["exec"], [x[0] for x in st["fetch_nodes"]], ptrs[2:],
+                                           [x[2] for x in st["fetch_nodes"]], sizes, H2D)
+        if st["grid"] != S // 64:
+            get_offload_ext().set_kernel_grid_x(st["exec"], st["attn_nodes"], S // 64)
+            st["grid"] = S // 64
+
+    @torch.no_grad()
+    def verify(self, tokens):
+        """Feeds the M = len(tokens) tokens at slots seq_len .. seq_len + M - 1 in one replay (can_verify(M) must
+        hold) and returns their final-norm hidden states [M, hidden] (a view, valid until the next verify of this M).
+        seq_len does not move: commit(n) keeps tokens[:n]. Afterwards (pinned) call prefetch_after_verify() while the
+        CPU head scores the rows, so the next launch's first copies are queued."""
+        M = len(tokens)
+        st = self._verify[M]
+        p = self.seq_len
+        assert p + M <= self.max_cache_len, "verify past the cache"
+        self.drop_speculation()
+        st["inp"].copy_(self._embed(torch.tensor([list(tokens)])))
+        self.pos.fill_(p)
+        if self.offload:
+            need = self._plan(p + M)
+            if not self._pref_covers(p, need) or self._verify_ws(self._pref_plan, M) is None:
+                self._prefetch(p, need)
+            torch.cuda.current_stream().wait_event(self.ev_pref)
+            self._apply_verify_plan(st, p, self._pref_plan)
+        else:
+            S = min(self.max_cache_len, -(-(p + M) // self.PLAN_STEP) * self.PLAN_STEP)
+            if st["grid"] != S // 64:
+                get_offload_ext().set_kernel_grid_x(st["exec"], st["attn_nodes"], S // 64)
+                st["grid"] = S // 64
+        st["graph"].replay()
+        if self.offload:
+            self._pref = None                   # the ring regions were reused
+            self._res_valid = p + M             # resident regions: slots 0 .. p + M - 1 written under this plan
+        self._vpending = (p, M, st)
+        return st["gout"][0]
+
+    def prefetch_after_verify(self):
+        """Pinned mode, after verify() and its D2H: queue the next launch's first copies (slots 0 .. p + M - 1 of the
+        two first rotating layers) under a plan that serves a step or a verify of up to M tokens at any accepted
+        length, so they run while the CPU head scores the rows."""
+        if not self.offload or self._vpending is None:
+            return
+        p, M, _ = self._vpending
+        if p + M < self.max_cache_len:
+            self._prefetch(p + M, self._plan(min(self.max_cache_len, p + 2 * M)))
+
+    def commit(self, n):
+        """Keep the first n (1..M) tokens of the last verify: seq_len = p + n, self.out = row n - 1. The slots of the
+        rejected tokens are rewritten by the next launch before they are read."""
+        p, M, st = self._vpending
+        assert 1 <= n <= M, (n, M)
+        self.seq_len = p + n
+        self.out.copy_(st["gout"][:, n - 1:n])
+        self._vpending = None
+
+    def rewind(self, n):
+        """Forget every slot from n on (seq_len = n <= seq_len): the next step / verify rewrites them (tests)."""
+        assert self.mode != "dynamic" and 0 < n <= self.seq_len
+        self.drop_speculation()
+        self._vpending = None
+        self.seq_len = n
+        if self.offload:
+            self._pref = None
+            self._res_valid = min(self._res_valid, n)
 
     # --- prefix KV export / import (prefix_cache.py): the Q8 records, byte for byte ---
     @property
@@ -907,10 +1136,11 @@ class NF4Decoder:
 
 def build_decoder(model, max_cache_len=None, cuda_graph=True, verbose=True, kv_dtype=DEFAULT_KV_DTYPE,
                   kv_offload=None, overlap_rows=None, prefill_attn=None, vram_budget_mib=None, kv_ring=None,
-                  attn_grid=None):
+                  attn_grid=None, verify_m=()):
     dec = NF4Decoder(model, max_cache_len, "graph" if cuda_graph else "dynamic", kv_dtype=kv_dtype,
                      kv_offload=kv_offload if cuda_graph else "none", overlap_rows=overlap_rows,
-                     prefill_attn=prefill_attn, vram_budget_mib=vram_budget_mib, kv_ring=kv_ring, attn_grid=attn_grid)
+                     prefill_attn=prefill_attn, vram_budget_mib=vram_budget_mib, kv_ring=kv_ring, attn_grid=attn_grid,
+                     verify_m=verify_m if (cuda_graph and kv_dtype == "q8") else ())
     if verbose:
         if cuda_graph:
             where = (f"pinned RAM {dec.host_bytes / 1024 ** 2:.0f} MiB + GPU pool {dec.kv_bytes / 1024 ** 2:.0f} MiB "

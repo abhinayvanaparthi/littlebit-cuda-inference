@@ -145,6 +145,104 @@ void rows_avx512(const int8_t* q, const float* s, const float* h, float* out, in
     }
 }
 
+// Batched scout (verify of M drafted tokens): out[m * ostride + r] for queries m < mq and rows r in [r0, r1), each
+// bit-identical to rows_avx512 with h = H + m * d: per (row, query) the same two accumulators (a: 16-chunks at
+// j % 32 == 0, b: at j % 32 == 16) fed in the same j order, then the same reduce and scale. The weights stream from
+// RAM once for all queries: blocks of 8 rows, D in tiles of 256 so the queries' hidden tiles stay in L1, each row's
+// widened chunks reused by up to 4 queries at a time; the accumulators are parked in an L1 buffer between tiles
+// (exact stores / reloads), so the per-accumulator FMA sequence is unchanged.
+constexpr int BATCH_RB = 8, BATCH_TD = 256, BATCH_MAXQ = 8;
+
+template <int R, int G>
+inline void batch_tile(const int8_t* const* w, const float* const* x, __m512* acc, int64_t j0, int64_t j1) {
+    // acc layout: [row][query][a, b] for this (row group, query group), contiguous R * G * 2
+    __m512 a[R][G], b[R][G];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int g = 0; g < G; ++g) { a[r][g] = acc[(r * G + g) * 2]; b[r][g] = acc[(r * G + g) * 2 + 1]; }
+    for (int64_t j = j0; j < j1; j += 32) {
+        __m512 wa[R], wb[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) { wa[r] = widen16(w[r] + j); wb[r] = widen16(w[r] + j + 16); }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const __m512 xa = _mm512_loadu_ps(x[g] + j), xb = _mm512_loadu_ps(x[g] + j + 16);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                a[r][g] = _mm512_fmadd_ps(wa[r], xa, a[r][g]);
+                b[r][g] = _mm512_fmadd_ps(wb[r], xb, b[r][g]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int g = 0; g < G; ++g) { acc[(r * G + g) * 2] = a[r][g]; acc[(r * G + g) * 2 + 1] = b[r][g]; }
+}
+
+// The hot case (1 row x 4 queries) written out by hand: MSVC does not unroll the template's loops (its __m512 arrays
+// would live on the stack), and without /arch:AVX512 it allocates only zmm0-15: 8 accumulators + 2 widened weight
+// chunks + 2 hidden chunks = 12 registers, no spills. Same per-accumulator FMA sequence as batch_tile<1, 4>.
+inline void batch_tile_1x4(const int8_t* w0, const float* const* x, __m512* acc, int64_t j0, int64_t j1) {
+    __m512 a0 = acc[0], b0 = acc[1], a1 = acc[2], b1 = acc[3], a2 = acc[4], b2 = acc[5], a3 = acc[6], b3 = acc[7];
+    const float* x0 = x[0];
+    const float* x1 = x[1];
+    const float* x2 = x[2];
+    const float* x3 = x[3];
+    for (int64_t j = j0; j < j1; j += 32) {
+        const __m512 wa = widen16(w0 + j), wb = widen16(w0 + j + 16);
+        a0 = _mm512_fmadd_ps(wa, _mm512_loadu_ps(x0 + j), a0);
+        b0 = _mm512_fmadd_ps(wb, _mm512_loadu_ps(x0 + j + 16), b0);
+        a1 = _mm512_fmadd_ps(wa, _mm512_loadu_ps(x1 + j), a1);
+        b1 = _mm512_fmadd_ps(wb, _mm512_loadu_ps(x1 + j + 16), b1);
+        a2 = _mm512_fmadd_ps(wa, _mm512_loadu_ps(x2 + j), a2);
+        b2 = _mm512_fmadd_ps(wb, _mm512_loadu_ps(x2 + j + 16), b2);
+        a3 = _mm512_fmadd_ps(wa, _mm512_loadu_ps(x3 + j), a3);
+        b3 = _mm512_fmadd_ps(wb, _mm512_loadu_ps(x3 + j + 16), b3);
+    }
+    acc[0] = a0; acc[1] = b0; acc[2] = a1; acc[3] = b1; acc[4] = a2; acc[5] = b2; acc[6] = a3; acc[7] = b3;
+}
+
+template <int R>
+inline void batch_group(int g, const int8_t* const* w, const float* const* x, __m512* acc, int64_t j0, int64_t j1) {
+    switch (g) {
+        case 1: batch_tile<R, 1>(w, x, acc, j0, j1); break;
+        case 2: batch_tile<R, 2>(w, x, acc, j0, j1); break;
+        case 3: batch_tile<R, 3>(w, x, acc, j0, j1); break;
+        default: batch_tile<R, 4>(w, x, acc, j0, j1); break;
+    }
+}
+
+void rows_avx512_batch(const int8_t* q, const float* s, const float* H, int mq, float* out, int64_t ostride,
+                       int64_t r0, int64_t r1, int64_t d) {
+    alignas(64) __m512 acc[BATCH_RB * BATCH_MAXQ * 2];
+    const float* xq[BATCH_MAXQ];
+    for (int m = 0; m < mq; ++m) xq[m] = H + m * d;
+    for (int64_t rb = r0; rb < r1; rb += BATCH_RB) {
+        const int nr = static_cast<int>(std::min<int64_t>(BATCH_RB, r1 - rb));
+        for (int i = 0; i < nr * mq * 2; ++i) acc[i] = _mm512_setzero_ps();
+        for (int64_t j0 = 0; j0 < d; j0 += BATCH_TD) {
+            const int64_t j1 = std::min<int64_t>(j0 + BATCH_TD, d);
+            for (int p = 0; p < nr; ++p) {
+                const int8_t* w = q + (rb + p) * d;
+                for (int m0 = 0; m0 < mq; m0 += 4) {
+                    const int G = std::min(4, mq - m0);
+                    __m512* ab = acc + (static_cast<int64_t>(p) * mq + m0) * 2;   // row p, queries m0..m0+G-1
+                    if (G == 4) batch_tile_1x4(w, xq + m0, ab, j0, j1);
+                    else batch_group<1>(G, &w, xq + m0, ab, j0, j1);
+                }
+            }
+        }
+        for (int p = 0; p < nr; ++p) {
+            const int64_t row = rb + p;
+            const __m512* ab = acc + static_cast<int64_t>(p) * mq * 2;
+            for (int m = 0; m < mq; ++m)
+                out[m * ostride + row] = _mm512_reduce_add_ps(_mm512_add_ps(ab[m * 2], ab[m * 2 + 1])) * s[row];
+        }
+    }
+}
+
 inline __m256 widen8(const int8_t* p) {
     return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p))));
 }
@@ -436,6 +534,132 @@ std::vector<double> int8_gemv(torch::Tensor q, torch::Tensor scale, torch::Tenso
     return {static_cast<double>(gm), total, 0.0, static_cast<double>(ub)};
 }
 
+// Batched int8_gemv for mq <= 8 hidden rows (the verify of drafted tokens): H fp32 [mq, D], out / key fp32 [mq, V],
+// idx int64 [mq, k], out16 fp16 [mq, V] (optional), hn fp64 per row. Every per-row result (out, key, out16, idx in
+// the same order, and the 4 returned values) is bit-identical to int8_gemv(row_start = 0) on that row with the same
+// thread count: the GEMV values are per (row, query) identical (rows_avx512_batch), and each query's post-processing
+// runs the same code on the same thread shares. Returns 4 * mq doubles {M, S, Tail, UB} per query.
+// sums = false skips the softmax sums (S = Tail = 0; only the mass-guard sampler reads them).
+std::vector<double> int8_gemv_batch(torch::Tensor q, torch::Tensor scale, torch::Tensor H, torch::Tensor out, int64_t k,
+                                    torch::Tensor idx, c10::optional<torch::Tensor> out16, int64_t isa, int64_t threads,
+                                    c10::optional<torch::Tensor> beta, std::vector<double> hn,
+                                    c10::optional<torch::Tensor> key, c10::optional<torch::Tensor> perm, double inv_t,
+                                    bool sums) {
+    TORCH_CHECK(q.device().is_cpu() && q.dtype() == torch::kInt8 && q.dim() == 2 && q.is_contiguous(), "q: int8 [V, D] CPU");
+    const int64_t v = q.size(0), d = q.size(1);
+    TORCH_CHECK(d % 64 == 0, "hidden size must be a multiple of 64");
+    TORCH_CHECK(H.dtype() == torch::kFloat32 && H.is_contiguous() && H.dim() == 2 && H.size(1) == d, "H: fp32 [mq, D]");
+    const int mq = static_cast<int>(H.size(0));
+    TORCH_CHECK(mq >= 1 && mq <= BATCH_MAXQ, "1 <= mq <= 8");
+    TORCH_CHECK(scale.dtype() == torch::kFloat32 && scale.is_contiguous() && scale.numel() == v, "scale: fp32 [V]");
+    TORCH_CHECK(out.dtype() == torch::kFloat32 && out.is_contiguous() && out.numel() >= mq * v, "out: fp32 [mq, V]");
+    TORCH_CHECK(k >= 0 && k <= v, "k out of range");
+    if (k > 0)
+        TORCH_CHECK(idx.dtype() == torch::kInt64 && idx.is_contiguous() && idx.numel() >= mq * k, "idx: int64 [mq, k]");
+    at::Half* hp16 = nullptr;
+    if (out16.has_value() && out16->defined()) {
+        TORCH_CHECK(out16->dtype() == torch::kFloat16 && out16->is_contiguous() && out16->numel() >= mq * v,
+                    "out16: fp16 [mq, V]");
+        hp16 = out16->data_ptr<at::Half>();
+    }
+    const float* bp = nullptr;
+    float* kp = nullptr;
+    if (beta.has_value() && beta->defined()) {
+        TORCH_CHECK(beta->dtype() == torch::kFloat32 && beta->is_contiguous() && beta->numel() == v, "beta: fp32 [V]");
+        TORCH_CHECK(key.has_value() && key->defined() && key->dtype() == torch::kFloat32 && key->is_contiguous() &&
+                    key->numel() >= mq * v, "key: fp32 [mq, V] (required with beta)");
+        TORCH_CHECK(static_cast<int>(hn.size()) >= mq, "hn: one norm per row");
+        bp = beta->data_ptr<float>();
+        kp = key->data_ptr<float>();
+    }
+    const int32_t* pp = nullptr;
+    if (perm.has_value() && perm->defined()) {
+        TORCH_CHECK(perm->dtype() == torch::kInt32 && perm->is_contiguous() && perm->numel() == v, "perm: int32 [V]");
+        pp = perm->data_ptr<int32_t>();
+    }
+    const Isa best = best_isa();
+    const Isa use = isa < 0 ? best : static_cast<Isa>(isa);
+    TORCH_CHECK(use <= best, "requested ISA ", isa_name(use), " is not supported here (best: ", isa_name(best), ")");
+    const bool f16c = best >= AVX2;
+    const int8_t* qp = q.data_ptr<int8_t>();
+    const float* sp = scale.data_ptr<float>();
+    const float* Hp = H.data_ptr<float>();
+    float* op = out.data_ptr<float>();
+    const float itf = static_cast<float>(inv_t);
+    const int nt = threads > 0 ? static_cast<int>(threads) : omp_get_max_threads();
+    std::vector<std::vector<int32_t>> cand(mq, std::vector<int32_t>(k > 0 ? static_cast<size_t>(nt) * k : 0));
+    std::vector<std::vector<int64_t>> ncand(mq, std::vector<int64_t>(nt, 0));
+    std::vector<std::vector<float>> rej(mq, std::vector<float>(nt, NEG_INF));
+    std::vector<float> tmax(static_cast<size_t>(mq) * nt, NEG_INF);
+    std::vector<double> tsum(static_cast<size_t>(mq) * nt, 0.0);
+#pragma omp parallel num_threads(nt)
+    {
+        const int t = omp_get_thread_num(), n = omp_get_num_threads();
+        int64_t r0, r1;
+        share(0, v, t, n, r0, r1);
+        if (r0 < r1) {
+            if (use == AVX512) rows_avx512_batch(qp, sp, Hp, mq, op, v, r0, r1, d);
+            else
+                for (int m = 0; m < mq; ++m) gemv_rows(use, qp, sp, Hp + m * d, op + m * v, r0, r1, d, 0);
+            for (int m = 0; m < mq; ++m) {
+                const float* om = op + m * v;
+                float* km = kp ? kp + m * v : nullptr;
+                const float* sel = km ? km : om;
+                float lm = NEG_INF;
+                for (int64_t r = r0; r < r1; ++r) lm = om[r] > lm ? om[r] : lm;
+                tmax[m * nt + t] = lm;
+                if (bp) {
+                    const float hnf = static_cast<float>(hn[m]);
+                    for (int64_t r = r0; r < r1; ++r) km[r] = om[r] + bp[r] * hnf;
+                }
+                if (hp16) {
+                    if (pp) to_half_scatter(om + r0, pp + r0, hp16 + m * v, r1 - r0, f16c);
+                    else to_half(om + r0, hp16 + m * v + r0, r1 - r0, f16c);
+                }
+                if (k > 0) {
+                    local_topk(sel, r0, r1, k, t, cand[m], ncand[m], rej[m]);
+                } else {
+                    float lk = NEG_INF;
+                    for (int64_t r = r0; r < r1; ++r) lk = sel[r] > lk ? sel[r] : lk;
+                    rej[m][t] = lk;
+                }
+            }
+        }
+#pragma omp barrier
+        for (int m = 0; m < mq && sums; ++m) {
+            float gm = NEG_INF;
+            for (int i = 0; i < nt; ++i) gm = tmax[m * nt + i] > gm ? tmax[m * nt + i] : gm;
+            tsum[m * nt + t] = r0 < r1 ? expsum(op + m * v + r0, r1 - r0, gm, use, itf) : 0.0;
+        }
+    }
+    std::vector<double> res;
+    res.reserve(static_cast<size_t>(mq) * 4);
+    for (int m = 0; m < mq; ++m) {
+        const float* om = op + m * v;
+        const float* sel = kp ? kp + m * v : om;
+        float gm = NEG_INF;
+        double total = 0.0;
+        for (int i = 0; i < nt; ++i) {
+            gm = tmax[m * nt + i] > gm ? tmax[m * nt + i] : gm;
+            total += tsum[m * nt + i];
+        }
+        if (k > 0) {
+            int64_t* ip = idx.data_ptr<int64_t>() + m * k;
+            const float ub = merge_topk(sel, k, nt, cand[m], ncand[m], rej[m], ip);
+            std::vector<float> chosen(static_cast<size_t>(k));
+            for (int64_t i = 0; i < k; ++i) chosen[i] = om[ip[i]];
+            const double s_sel = sums ? expsum(chosen.data(), k, gm, use, itf) : 0.0;
+            res.insert(res.end(), {static_cast<double>(gm), total, total - s_sel > 0.0 ? total - s_sel : 0.0,
+                                   static_cast<double>(ub)});
+        } else {
+            float ub = NEG_INF;
+            for (int i = 0; i < nt; ++i) ub = rej[m][i] > ub ? rej[m][i] : ub;
+            res.insert(res.end(), {static_cast<double>(gm), total, 0.0, static_cast<double>(ub)});
+        }
+    }
+    return res;
+}
+
 // Split hook, first half: out[r] for scout rows r in [r0, r1) only (same arithmetic as int8_gemv). Returns
 // {argmax row, its value} over that range (lowest row on ties). int8_gemv(..., row_start = r1) finishes the rest.
 std::vector<double> int8_rows(torch::Tensor q, torch::Tensor scale, torch::Tensor h, torch::Tensor out, int64_t r0,
@@ -524,6 +748,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out16") = py::none(), py::arg("isa") = -1, py::arg("threads") = 0, py::arg("pf") = 0,
           py::arg("beta") = py::none(), py::arg("hn") = 0.0, py::arg("key") = py::none(), py::arg("perm") = py::none(),
           py::arg("inv_t") = 1.0, py::arg("row_start") = 0);
+    m.def("int8_gemv_batch", &int8_gemv_batch, "int8_gemv for mq <= 8 hidden rows, weights streamed once; per row "
+          "bit-identical to int8_gemv; returns 4 values per row", py::arg("q"), py::arg("scale"), py::arg("H"),
+          py::arg("out"), py::arg("k"), py::arg("idx"), py::arg("out16") = py::none(), py::arg("isa") = -1,
+          py::arg("threads") = 0, py::arg("beta") = py::none(), py::arg("hn") = std::vector<double>{},
+          py::arg("key") = py::none(), py::arg("perm") = py::none(), py::arg("inv_t") = 1.0, py::arg("sums") = true);
     m.def("int8_rows", &int8_rows, "split hook: scout rows [r0, r1) only; returns [argmax row, value]",
           py::arg("q"), py::arg("scale"), py::arg("h"), py::arg("out"), py::arg("r0"), py::arg("r1"),
           py::arg("isa") = -1, py::arg("threads") = 0);

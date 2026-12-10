@@ -232,6 +232,120 @@ class TwoStageCPUHead(nn.Module):
         tk = float(vals.max()) if k == 1 else float(vals.topk(k).values[-1])
         return tk > ub + abs(ub) * REL_MARGIN + ABS_MARGIN
 
+    def _rescore(self, h16, idx, gm, tail, ub, approx, key, out16):
+        """Certification of one row: exact FP16 re-score of the scout rows idx, escalation along the ladder until the
+        sampler's decision is certified (else the full FP16 head); the exact rows go into out16 (token order).
+        out16 None (greedy only): no logits, the token is the argmax. Returns (level, full, token or None)."""
+        levels = self.levels
+        rows = idx
+        ids = self.perm[rows]
+        exact = F.linear(h16, self.weight.index_select(0, ids))[0]   # bit-identical to the FP16 head's rows
+        frac = self._tail(exact, gm, tail)
+        force_full = self.guard is not None and self.guard < 0
+        level, full = 0, force_full
+        while not full and not self._certified(exact, ids, ub, frac):
+            level += 1
+            if level >= len(levels) or levels[level] >= self.weight.shape[0]:
+                full = True
+                break
+            kk = levels[level]
+            top = torch.empty(kk, dtype=torch.long)
+            ub = self.ext.select_topk(key, kk, top, self.threads)
+            self._mark[rows] = True
+            extra = top[~self._mark[top]]
+            self._mark[rows] = False
+            if extra.numel():
+                if self.spec["k"] == 0:
+                    tail = max(tail - self.ext.expsum_t(approx[extra].contiguous(), gm, self.spec["inv_t"]), 0.0)
+                eids = self.perm[extra]
+                exact = torch.cat([exact, F.linear(h16, self.weight.index_select(0, eids))[0]])
+                rows, ids = torch.cat([rows, extra]), torch.cat([ids, eids])
+                frac = self._tail(exact, gm, tail)
+        token = None
+        if full:
+            level = len(levels)
+            logits = F.linear(h16, self.weight)[0]            # full FP16 head (bit-identical)
+            if out16 is not None:
+                out16.copy_(logits)
+            else:
+                token = int(torch.argmax(logits))
+        elif out16 is not None:
+            out16.index_copy_(0, ids, exact)
+        else:                                                 # greedy without logits: argmax of the certified rows
+            top = exact.max()                                 # (lowest token id on ties, as argmax over the logits)
+            token = int(ids[exact == top].min())
+        self.last_tail, self.last_level, self.last_ub = frac, level, ub
+        return level, full, token
+
+    def _batch_buffers(self, m):
+        v, d = self.weight.shape
+        if getattr(self, "_bq", 0) < m:
+            self._bq = m
+            self.h_cpu_b = torch.empty(m, d, dtype=torch.float16, pin_memory=self.pinned)
+            self.out16_b = torch.empty(m, v, dtype=torch.float16, pin_memory=self.pinned)
+            self.approx_b = torch.empty(m, v, dtype=torch.float32)
+            self.key_b = torch.empty(m, v, dtype=torch.float32)
+            self.copied_b = torch.cuda.Event() if self.pinned else None
+
+    @torch.no_grad()
+    def forward_batch(self, hidden_states, after_d2h=None, logits=True):
+        """Logits for M <= 8 hidden rows [M, D] (the verify of drafted tokens): the INT8 scout streams its weights
+        once for all rows (int8_gemv_batch), then each row is certified as in forward(). Row m of the result is
+        bit-identical to forward(hidden_states[m]) under the same sampling spec. Returns [M, V] fp16 on the input's
+        device. after_d2h: called once the rows reached the CPU (as self.after_d2h in forward).
+        logits=False (greedy spec only): no fp16 logits and no softmax sums; returns the M certified argmax token ids
+        (a list), each equal to argmax(forward(row m))."""
+        dev = hidden_states.device
+        m = hidden_states.shape[0]
+        assert hidden_states.dim() == 2 and 1 <= m <= 8, "hidden_states: [M <= 8, D]"
+        self._batch_buffers(m)
+        t0 = time.perf_counter()
+        if self.copied_b is not None:
+            self.copied_b.synchronize()
+        h16 = self.h_cpu_b[:m]
+        h16.copy_(hidden_states)                              # D2H (synchronous for the default stream)
+        if after_d2h is not None:
+            after_d2h()
+        t1 = time.perf_counter()
+        k = self.levels[0]
+        if getattr(self, "_bidx", None) is None or self._bidx.shape != (8, k):
+            self._bidx = torch.empty(8, k, dtype=torch.long)
+        hf = h16.float()
+        hn = [float(torch.linalg.vector_norm(hf[i], dtype=torch.float64)) * (1 + 1e-6) for i in range(m)]
+        if not logits:
+            assert self.spec["k"] == 1, "logits=False needs the greedy spec (set_sampling(temperature=0))"
+        res = self.ext.int8_gemv_batch(self.q, self.scale, hf, self.approx_b, k, self._bidx,
+                                       self.out16_b if logits else None, self.isa, self.threads, self.beta, hn,
+                                       self.key_b, self.perm32, self.spec["inv_t"], self.spec["k"] == 0)
+        t3 = time.perf_counter()
+        st = self.stats
+        tokens = []
+        for i in range(m):
+            gm, _, tail, ub = res[4 * i: 4 * i + 4]
+            level, full, tok = self._rescore(h16[i:i + 1], self._bidx[i], gm, tail, ub, self.approx_b[i],
+                                             self.key_b[i], self.out16_b[i] if logits else None)
+            tokens.append(tok)
+            st["calls"] += 1
+            st["fallbacks"] += int(full)
+            name = "full" if full else str(self.levels[level])
+            st["levels"][name] = st["levels"].get(name, 0) + 1
+        t4 = time.perf_counter()
+        if not logits:
+            out = tokens
+        elif dev.type == "cuda":
+            out = torch.empty(m, self.out16_b.shape[1], dtype=torch.float16, device=dev)
+            out.copy_(self.out16_b[:m], non_blocking=self.pinned)
+            if self.copied_b is not None:
+                self.copied_b.record()
+        else:
+            out = self.out16_b[:m].clone()
+        st["batches"] = st.get("batches", 0) + 1
+        st["d2h_ms"] += (t1 - t0) * 1e3
+        st["scout_ms"] += (t3 - t1) * 1e3
+        st["rescore_ms"] += (t4 - t3) * 1e3
+        st["total_ms"] += (time.perf_counter() - t0) * 1e3
+        return out
+
     @torch.no_grad()
     def forward(self, hidden_states):
         dev = hidden_states.device
@@ -255,36 +369,7 @@ class TwoStageCPUHead(nn.Module):
         levels = self.levels
         _, idx, (gm, _, tail, ub) = self.scout(h16, levels[0], self.out16, row_start)
         t3 = time.perf_counter()
-        rows = idx
-        ids = self.perm[rows]
-        exact = F.linear(h16, self.weight.index_select(0, ids))[0]   # bit-identical to the FP16 head's rows
-        frac = self._tail(exact, gm, tail)
-        force_full = self.guard is not None and self.guard < 0
-        level, full = 0, force_full
-        while not full and not self._certified(exact, ids, ub, frac):
-            level += 1
-            if level >= len(levels) or levels[level] >= self.weight.shape[0]:
-                full = True
-                break
-            kk = levels[level]
-            top = torch.empty(kk, dtype=torch.long)
-            ub = self.ext.select_topk(self.key, kk, top, self.threads)
-            self._mark[rows] = True
-            extra = top[~self._mark[top]]
-            self._mark[rows] = False
-            if extra.numel():
-                if self.spec["k"] == 0:
-                    tail = max(tail - self.ext.expsum_t(self.approx[extra].contiguous(), gm, self.spec["inv_t"]), 0.0)
-                eids = self.perm[extra]
-                exact = torch.cat([exact, F.linear(h16, self.weight.index_select(0, eids))[0]])
-                rows, ids = torch.cat([rows, extra]), torch.cat([ids, eids])
-                frac = self._tail(exact, gm, tail)
-        if full:
-            level = len(levels)
-            self.out16.copy_(F.linear(h16, self.weight)[0])   # full FP16 head (bit-identical)
-        else:
-            self.out16.index_copy_(0, ids, exact)
-        self.last_tail, self.last_level, self.last_ub = frac, level, ub
+        level, full, _ = self._rescore(h16, idx, gm, tail, ub, self.approx, self.key, self.out16)
         t4 = time.perf_counter()
         if dev.type == "cuda":
             out = torch.empty(self.out16.shape, dtype=torch.float16, device=dev)

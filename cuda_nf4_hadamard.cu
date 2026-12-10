@@ -321,7 +321,265 @@ nf4_hadamard_gemv_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Multi-row decode GEMV (M = 2..8, speculative verify; PROJECT_HANDOFF §4r). Row-exact: every output (t, o) is
+// computed with the M = 1 GEMV's arithmetic and order - per lane l (columns tile*1024 + 32 l .. + 31 of each
+// 1024-column tile) part = the 32-code fmaf chain (nf4_dot32 order), acc = fmaf(scale, part, acc) over the tiles in
+// order, then the same xor warp reduction and epilogue - so y[t] is bit-identical to launching the GEMV on x[t].
+// Each weight is read from DRAM once for all M rows:
+//   1) nf4_rotate_rows_kernel: x [M, K] fp16 -> xr fp32 [M, K/1024, 8, 32] float4 (the GEMV's rotation, verbatim,
+//      stored lane-interleaved)
+//   2) nf4_gemv_multi_kernel: persistent blocks of 16 warps; a warp owns R_ROWS weight rows (MODE 0: R_ROWS outputs;
+//      MODE 1: R_ROWS / 2 gate/up pairs) for the block's TB tokens; the block copies their whole rotated x into
+//      shared memory once (no further barriers), the weights are software-pipelined one tile ahead, and each x float4
+//      read serves all of the warp's rows. Token teams (below) split larger M * K over blocks sharing weight rows.
+// ---------------------------------------------------------------------------------------------
+__global__ void __launch_bounds__(256)
+nf4_rotate_rows_kernel(const __half* __restrict__ X, const __half* __restrict__ signs, float* __restrict__ xr,
+                       int M, int K)
+{
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int chunks = K >> 7;
+    if (warp >= M * chunks) return;
+    const int t = warp / chunks, c = warp % chunks;
+    const int col = c * 128 + lane * 4;
+    const uint2 raw = *reinterpret_cast<const uint2*>(X + (size_t)t * K + col);
+    const uint2 sr  = *reinterpret_cast<const uint2*>(signs + col);
+    const float2 a  = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 b  = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    const float2 sa = __half22float2(*reinterpret_cast<const __half2*>(&sr.x));
+    const float2 sb = __half22float2(*reinterpret_cast<const __half2*>(&sr.y));
+    float v[4] = {a.x * sa.x, a.y * sa.y, b.x * sb.x, b.y * sb.y};
+    float p0 = v[0] + v[1], p1 = v[0] - v[1], p2 = v[2] + v[3], p3 = v[2] - v[3];
+    v[0] = p0 + p2; v[2] = p0 - p2; v[1] = p1 + p3; v[3] = p1 - p3;
+    #pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[j], m);
+            v[j] = (lane & m) ? (o - v[j]) : (v[j] + o);
+        }
+    }
+    const float inv_sqrt128 = 0.08838834764831845f;
+    const int tile = col / TILE_COLS, p = col % TILE_COLS;
+    const float4 val = make_float4(v[0] * inv_sqrt128, v[1] * inv_sqrt128, v[2] * inv_sqrt128, v[3] * inv_sqrt128);
+    // lane-interleaved: float4 q (columns 4q..4q+3) of GEMV lane l at ((t, tile) * 8 + q) * 32 + l -> a warp's reads
+    // of one q are 512 contiguous bytes
+    const int gl = p >> 5, q = (p & 31) >> 2;
+    reinterpret_cast<float4*>(xr)[(((size_t)t * (K / TILE_COLS) + tile) * 8 + q) * 32 + gl] = val;
+}
+
+#define MULTI_THREADS 512
+#define MULTI_SMEM_MAX 101376       // sm_86: 99 KB of dynamic shared memory per block
+// Token teams: x of TB rows (TB * K fp32) lives in shared memory. When M * K * 4 B does not fit, the M rows are split
+// over a team of S = ceil(M / TB) blocks on S SMs that walk the same weight rows in the same order: the weights come
+// from DRAM once (first block) and from L2 for the team's other blocks. Block b: team b / S, token share b % S.
+template <int TB, int MODE, int R_ROWS>
+__global__ void __launch_bounds__(MULTI_THREADS, 1)
+nf4_gemv_multi_kernel(
+    const float*    __restrict__ xr,      // [M, K/1024, 8, 32] float4, lane-interleaved rotated x
+    const uint32_t* __restrict__ Wq,      // [rows, K/8]
+    const __half*   __restrict__ scales,  // [rows, K/128]
+    const float*    __restrict__ lut_g,   // [16]
+    __half*         __restrict__ Y,       // [M, n_out]
+    int K, int n_out, int M, int S)
+{
+    constexpr int NW = MULTI_THREADS / 32;
+    constexpr int UNITS = MODE == 0 ? R_ROWS : R_ROWS / 2;   // outputs per warp
+    extern __shared__ __align__(16) float msm[];
+    float* lut = msm;                                // 16 floats, then x of this block's TB rows
+    const float4* xv4 = reinterpret_cast<const float4*>(msm + 16);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int team = blockIdx.x / S, n_teams = gridDim.x / S;
+    const int tok0 = (blockIdx.x % S) * TB;
+    const int cnt = min(TB, M - tok0);               // rows of this block (the rest of x is zero, outputs skipped)
+    if (threadIdx.x < 16) lut[threadIdx.x] = lut_g[threadIdx.x];
+    {
+        const int n4 = TB * K / 4, live4 = cnt * K / 4;
+        const float4* src = reinterpret_cast<const float4*>(xr) + (size_t)tok0 * K / 4;
+        float4* dst = reinterpret_cast<float4*>(msm + 16);
+        for (int i = threadIdx.x; i < n4; i += MULTI_THREADS)
+            dst[i] = i < live4 ? src[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    __syncthreads();                                 // lut + x published; no barrier below
+    const int words_per_row = K >> 3, groups_per_row = K >> 7, n_tiles = K / TILE_COLS;
+    const int per_block = NW * UNITS;
+    const int n_groups = (n_out + per_block - 1) / per_block;
+
+    // weights of (group, tile) work items, software-pipelined: item i + 1's loads are issued before item i computes
+    int row[R_ROWS];
+    bool ok[R_ROWS];
+    auto rows_of = [&](int g) {
+        const int u0 = g * per_block + warp * UNITS;
+        #pragma unroll
+        for (int r = 0; r < R_ROWS; r++) {
+            const int u = u0 + (MODE == 0 ? r : (r >> 1));
+            ok[r] = u < n_out;
+            row[r] = MODE == 0 ? u : ((r & 1) ? n_out + u : u);
+        }
+    };
+    uint4 nw[R_ROWS];
+    float ns[R_ROWS];
+    auto load = [&](int tile) {
+        #pragma unroll
+        for (int r = 0; r < R_ROWS; r++) {
+            if (ok[r]) {
+                nw[r] = __ldg(reinterpret_cast<const uint4*>(Wq + (size_t)row[r] * words_per_row +
+                                                             tile * TILE_WORDS + lane * 4));
+                ns[r] = __half2float(scales[(size_t)row[r] * groups_per_row + tile * 8 + (lane >> 2)]);
+            } else {
+                nw[r] = make_uint4(0, 0, 0, 0);
+                ns[r] = 0.f;
+            }
+        }
+    };
+    if (cnt <= 0) return;
+    int g = team;
+    if (g >= n_groups) return;                       // uniform per block
+    rows_of(g);
+    load(0);
+
+    for (; g < n_groups; g += n_teams) {
+        float acc[R_ROWS][TB];
+        #pragma unroll
+        for (int r = 0; r < R_ROWS; r++)
+            #pragma unroll
+            for (int t = 0; t < TB; t++) acc[r][t] = 0.f;
+        bool ok_cur[R_ROWS];
+        int row_cur[R_ROWS];
+        #pragma unroll
+        for (int r = 0; r < R_ROWS; r++) { ok_cur[r] = ok[r]; row_cur[r] = row[r]; }
+
+        for (int tile = 0; tile < n_tiles; tile++) {
+            uint4 wv[R_ROWS];
+            float sv[R_ROWS];
+            #pragma unroll
+            for (int r = 0; r < R_ROWS; r++) { wv[r] = nw[r]; sv[r] = ns[r]; }
+            if (tile + 1 < n_tiles) {
+                load(tile + 1);
+            } else if (g + n_teams < n_groups) {
+                rows_of(g + n_teams);
+                load(0);
+            }
+            float part[R_ROWS][TB];
+            #pragma unroll
+            for (int r = 0; r < R_ROWS; r++)
+                #pragma unroll
+                for (int t = 0; t < TB; t++) part[r][t] = 0.f;
+            #pragma unroll
+            for (int q = 0; q < 8; q++) {
+                float wl[R_ROWS][4];
+                #pragma unroll
+                for (int r = 0; r < R_ROWS; r++) {
+                    const uint32_t words[4] = {wv[r].x, wv[r].y, wv[r].z, wv[r].w};
+                    const uint32_t w = words[q >> 1] >> ((q & 1) * 16);
+                    wl[r][0] = lut[(w      ) & 15];
+                    wl[r][1] = lut[(w >>  4) & 15];
+                    wl[r][2] = lut[(w >>  8) & 15];
+                    wl[r][3] = lut[(w >> 12) & 15];
+                }
+                #pragma unroll
+                for (int t = 0; t < TB; t++) {
+                    const float4 x = xv4[((t * n_tiles + tile) * 8 + q) * 32 + lane];
+                    #pragma unroll
+                    for (int r = 0; r < R_ROWS; r++) {
+                        part[r][t] = fmaf(wl[r][0], x.x, part[r][t]);
+                        part[r][t] = fmaf(wl[r][1], x.y, part[r][t]);
+                        part[r][t] = fmaf(wl[r][2], x.z, part[r][t]);
+                        part[r][t] = fmaf(wl[r][3], x.w, part[r][t]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < R_ROWS; r++)
+                #pragma unroll
+                for (int t = 0; t < TB; t++) acc[r][t] = fmaf(sv[r], part[r][t], acc[r][t]);
+        }
+        #pragma unroll
+        for (int r = 0; r < R_ROWS; r++)
+            #pragma unroll
+            for (int t = 0; t < TB; t++)
+                #pragma unroll
+                for (int m = 16; m > 0; m >>= 1) acc[r][t] += __shfl_xor_sync(0xffffffffu, acc[r][t], m);
+        if (lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < R_ROWS; r += (MODE == 0 ? 1 : 2)) {
+                if (!ok_cur[r]) continue;
+                const int u = row_cur[r];                // MODE 1: the gate row index == the output index
+                #pragma unroll
+                for (int t = 0; t < TB; t++) {
+                    if (t >= cnt) break;
+                    if (MODE == 0) {
+                        Y[(size_t)(tok0 + t) * n_out + u] = __float2half(acc[r][t]);
+                    } else {
+                        const float a0 = acc[r][t], a1 = acc[r + 1][t];
+                        Y[(size_t)(tok0 + t) * n_out + u] = __float2half(a0 / (1.f + __expf(-a0)) * a1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static int g_num_sms = 0;
+static int g_multi_enabled = 1;
+
+template <int TB, int MODE>
+static void launch_multi_t(const float* xr, const uint32_t* Wq, const __half* scales, const float* lut, __half* Y,
+                           int M, int K, int n_out, cudaStream_t stream)
+{
+    constexpr int R = 4;
+    const int S = (M + TB - 1) / TB;
+    const int per_block = (MULTI_THREADS / 32) * (MODE == 0 ? R : R / 2);
+    const int groups = (n_out + per_block - 1) / per_block;
+    int teams = g_num_sms / S;
+    if (teams > groups) teams = groups;
+    if (teams < 1) teams = 1;
+    const int smem = (16 + TB * K) * (int)sizeof(float);
+    static int configured = 0;
+    if (!configured) {
+        cudaFuncSetAttribute(nf4_gemv_multi_kernel<TB, MODE, R>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             MULTI_SMEM_MAX);
+        configured = 1;
+    }
+    nf4_gemv_multi_kernel<TB, MODE, R><<<teams * S, MULTI_THREADS, smem, stream>>>(xr, Wq, scales, lut, Y, K, n_out,
+                                                                                   M, S);
+}
+
+extern "C" void nf4_set_multi(int enabled) { g_multi_enabled = enabled; }
+extern "C" int nf4_multi_enabled() { return g_multi_enabled; }
+
+// x [M, K] fp16 (2 <= M <= 8), xr workspace fp32 [M * K] (nf4_multi_workspace_floats)
+extern "C" void launch_nf4_hadamard_linear_multi(
+    const __half* X, const uint32_t* Wq, const __half* scales, const __half* signs, const float* lut, float* xr,
+    __half* Y, int M, int K, int n_out, int mode, cudaStream_t stream)
+{
+    if (g_num_sms == 0) {
+        int dev; cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&g_num_sms, cudaDevAttrMultiProcessorCount, dev);
+    }
+    const int warps = M * (K >> 7);
+    nf4_rotate_rows_kernel<<<(warps + 7) / 8, 256, 0, stream>>>(X, signs, xr, M, K);
+    // rows per block: as many as fit in shared memory, then split evenly over the team
+    int fit = (MULTI_SMEM_MAX / (int)sizeof(float) - 16) / K;
+    if (fit > 6) fit = 6;
+    const int S = (M + fit - 1) / fit;
+    const int TB = (M + S - 1) / S;
+#define MULTI(TT) do { if (mode == 0) launch_multi_t<TT, 0>(xr, Wq, scales, lut, Y, M, K, n_out, stream); \
+                       else           launch_multi_t<TT, 1>(xr, Wq, scales, lut, Y, M, K, n_out, stream); } while (0)
+    switch (TB) {
+        case 1: MULTI(1); break;
+        case 2: MULTI(2); break;
+        case 3: MULTI(3); break;
+        case 4: MULTI(4); break;
+        case 5: MULTI(5); break;
+        default: MULTI(6); break;
+    }
+#undef MULTI
+}
+
+extern "C" int nf4_multi_workspace_floats(int M, int K) { return M * K; }
 
 template <int MODE>
 static void launch_gemv(const __half* X, const uint32_t* Wq, const __half* scales, const __half* signs,

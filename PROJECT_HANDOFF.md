@@ -1200,6 +1200,115 @@ Every 3-bit option at least doubles KL. Sub-4-bit weights join the sub-8-bit KV 
 - Device peak 3,829 MiB (nvidia-smi, 1 s polling across all suites), WDDM shared usage flat at the post-load
   baseline: **0 spill**.
 
+## 4r. Milestone 7 Phase A — bit-exact batched verify engine (2026-12-10)
+The three §4o kernels plus a captured verify graph and a batched certified CPU head. Every verified row is
+bit-identical to sequential M = 1 decode: hidden state, logits and argmax.
+
+### Design
+- **Multi-row NF4 GEMV** (`cuda_nf4_hadamard.cu` `nf4_rotate_rows_kernel` + `nf4_gemv_multi_kernel`; used by
+  `nf4_hadamard_linear` for every 2 ≤ M ≤ 8 call, including small prefill chunks).
+  - Row-exact: each output keeps the M = 1 GEMV's per-lane 32-code `fmaf` chain, its per-tile `fmaf(scale, part,
+    acc)` order and its xor reduction.
+  - Each weight is read from DRAM once for all rows.
+  - 512-thread persistent blocks: the block's rotated x rows live in dynamic shared memory (copied once, no further
+    barriers) and the weights are software-pipelined one tile ahead.
+  - "Token teams": when M · K · 4 B does not fit, S blocks on different SMs split the rows and walk the same weight
+    rows, so the weights come from L2 for all but the first.
+  - `set_multi(False)` restores the tiled kernel (A/B).
+- **Multi-query Q8 attention** (`cuda_decode_attn.cu` `decode_attn_split_mq_kernel` / `decode_attn_merge_mq_kernel`,
+  `decode_attention_q8_mq`).
+  - Queries at pos .. pos + M − 1 read each 64-key KV tile once; query m sees its own live keys.
+  - Warp w owns M query rows in registers and scores 8 keys per batch with a transposed butterfly (offsets 16, 8, 4
+    halve the key set, then 2 and 1). Each key's sum pairs lanes in the M = 1 order, so scores are bit-identical.
+  - Max / exp / P·V and the merge repeat the M = 1 arithmetic per query.
+  - Workspace address and partial stride are read from the device (`vws`), so the graph can place them per plan.
+- **Batched CPU head** (`cpu_lm_head.cpp` `int8_gemv_batch` / `rows_avx512_batch`,
+  `TwoStageCPUHead.forward_batch`).
+  - The INT8 scout streams once for M ≤ 8 rows: blocks of 8 rows, D tiles of 256 so the hidden tiles stay in L1,
+    and each widened weight chunk feeds 4 queries (`batch_tile_1x4`).
+  - The per-(row, query) accumulators keep the M = 1 two-accumulator order, parked exactly in L1 between tiles.
+  - The 1 × 4 tile is written out by hand: MSVC does not unroll template loops, and without `/arch:AVX512` it
+    allocates only zmm0–15. The first 2 × 4 version spilled to the stack (45 → 33 ms at M = 8).
+  - Per-row post-processing (keys, fp16 scatter, local top-k) uses the M = 1 code on the same thread shares, so
+    `idx` and every certification step match. Certification is the shared `_rescore` (now also used by `forward`).
+  - `logits=False` (greedy only) returns the certified argmax ids: no fp16 scatter, no softmax sums, no H2D.
+- **Verify graph** (`NF4Decoder._capture_verify` / `verify` / `commit` / `prefetch_after_verify` / `rewind`;
+  `build_decoder(verify_m=(4,))`).
+  - One graph per M, captured at build while the cache is empty.
+  - The body is the decode body for M rows: per-row exact RMSNorm (`_rownorm`). torch picks its reduce
+    configuration by shape, so a `[1, M, 4096]` mean is not row-exact; each row's fp32 mean runs in the M = 1 shape
+    and the elementwise ops run batched. Then multi-row linears, `kv_store_q8` of M tokens, and multi-query attention.
+  - Pinned: the rotating layers use a 2-slot ring. The multi-query workspace goes in the region the 3-slot M = 1
+    ring leaves free (M · S · 260 B ≤ one S-slot region for M ≤ 8), or after the resident layers when all are resident.
+  - `_prefetch(n, plan)` generalizes `_prefetch_next`. A queued prefetch serves any launch at p ≤ n under a plan of
+    capacity ≥ the need, and the resident check is `_res_valid >= n`. Later slots are rewritten before any read.
+    M = 1 flows are unchanged.
+  - `verify()` leaves `seq_len`; `commit(n)` keeps n tokens and sets `self.out` to row n − 1.
+  - `prefetch_after_verify()` queues the next launch's first copies (slots 0 .. p + M − 1, plan for p + 2M) while
+    the CPU head runs.
+
+### Microbenchmarks (RTX 3050 Ti, i5-11400H)
+| | M = 1 | M = 2 | M = 4 | M = 8 | target |
+|---|---|---|---|---|---|
+| NF4 GEMM, 36 layers × 4 linears (`test_nf4_multi.py`) | 21.9 ms | 24.6 | **27.9** | 49.6 | ≤ 28 (M 4 / 8) |
+| (old tiled kernel) | | | 46.6 | 87.7 | |
+| Q8 attention, 36 calls, 512 / 4K / 16K keys (`test_decode_attn_mq.py`) | 1.2 / 7.0 / 22.3 | | 1.5 / 8.7 / 27.8 | 3.3 / 16.4 / 54.5 | |
+| CPU head, greedy, certified (`forward_batch`) | 18.6–19.3 | 21–25 | **25.3–27.6** | 44–51 | ≤ 28 |
+| (M × `forward`) | | 36–40 | 74–76 | 147–154 | |
+
+- M = 8 misses both 28 ms targets:
+  - GEMM: the shared-memory pipe (LUT + x loads per FMA) bounds it.
+  - Head: compute-bound, 8 FMAs per widened chunk on one 512-bit FMA port.
+  - Five GEMV layouts and three head layouts were tried (all bit-exact). M = 4 meets both and is the operating point.
+- Exactness: `test_nf4_multi.py` 0 differing elements for every shape and M = 2..8 (multi and tiled vs per-row
+  M = 1). `test_decode_attn_mq.py` 0 of 1,863,680 outputs differ per cache size (16K, 32K), 13 positions × mq 2..8.
+  `test_cpu_lm_head.py` [batch]: `forward_batch` == M × `forward` for mass (T 1), greedy, top-20, mass T 0.6 with
+  the 0.01 guard (escalations to the full head) and forced full head. Tokens-only path == argmax: ALL PASS.
+
+### Gates (`bench_verify.py` → logs/bench_verify.json, logs/bench_verify_m4.json; pinned, 16K, PROJECT_HANDOFF prompt)
+- **Exactness:** 8 tokens (5 greedy, then 3 random) via 8 × `step()` vs one `verify(M)` after a rewind, M = 4 and 8,
+  at 512 / 4,096 / 15,000 context: hidden rows, logits rows and argmax are **bit-identical** (max |diff| 0, KL 0,
+  0 mismatches). The tokens-only greedy path agrees.
+- **Latency** (GPU = one replay, first copies already queued; CPU head = greedy `forward_batch`; Exp 1 model =
+  decode × (1 + 0.05 (M − 1)) + 24 ms):
+
+| ctx | M | GPU ms | × M = 1 | CPU head ms | total ms | Exp 1 model ms | ms / token if all accepted |
+|---|---|---|---|---|---|---|---|
+| 512 | 1 | 24.8 | 1.00 | 19.1 | 44.0 | — | 44.0 (29 with the §4j overlap) |
+| 512 | 4 | 36.0 | 1.45 | 27.4 | 63.4 | 52.6 | **15.8** |
+| 512 | 8 | 61.5 | 2.52 | 43.7 | 105.2 | 57.0 | 13.2 |
+| 4K | 1 | 30.9 | 1.00 | 19.1 | 50.0 | — | 50.0 |
+| 4K | 4 | 43.2 | 1.40 | 28.6 | 71.8 | 59.5 | **17.9** |
+| 4K | 8 | 75.0 | 2.24 | 45.4 | 120.4 | 69.2 | 15.1 |
+| 15K | 1 | 95.3 | 1.00 | 18.6 | 113.9 | — | 113.9 |
+| 15K | 4 | 97.9 | 1.03 | 30.8 | 128.7 | 133.6 | **32.2** |
+| 15K | 8 | 132.3 | 1.08 | 50.1 | 182.4 | 189.7 | 22.8 |
+
+  (M = 8 rows from the first run, which captured both graphs; its M = 1 / 4 rows agree within run noise.)
+- **Cost model:**
+  - At 15K the model holds or is pessimistic: verify ≈ one PCIe-bound step.
+  - At ≤ 4K it is optimistic. M = 4 costs +40–45 % GPU (model +15 %) and 27–29 ms of CPU head (model 24): measured
+    totals are +20 % over the model.
+  - M = 8 is 1.85× the model at 512. With M = 4, a verify still beats sequential decode once ≥ 2.2 tokens per
+    verify are kept at 512 (≥ 1.4 at 4K, ≥ 1.2 at 15K).
+- **VRAM:**
+  - Each verify graph costs ~20 (M 4) / 24 (M 8) MiB of driver memory that torch does not track (≈ 2,900 nodes).
+    Torch's own allocation grows by only ~2 MiB.
+  - Engine config (M = 4 graph only): peak **3,841 MiB** (nvidia-smi), WDDM shared usage flat at the post-build
+    baseline (**0 spill**).
+  - Both graphs (M 4 + 8) peaked at 3,865 MiB, over the 3,860 cap, so the engine captures M = 4 only. The pool
+    budget is unchanged.
+- **Regressions:**
+  - `bench_kv_offload.py --phase parity --prefill-attn fp32`: tokens + prompt hidden exact vs the reference, pinned
+    vs none Δ 0 across the re-plan.
+  - `bench_overlap.py` ALL PASS: greedy 33.4 / 32.0 / 32.0 tok/s, overlap on.
+  - `test_kv_q8.py`, `test_cpu_lm_head.py` ALL PASS.
+
+### Next
+- Phase B (prompt-lookup drafts in `run_qwen3_nf4.py` + `server_littlebit.py`, greedy bit-identical to
+  `--no-speculative`, M = 4 / K = 3).
+- Fewer verify-graph nodes: a fused row-exact RMSNorm would cut ~1,400 nodes and part of the 20 MiB.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -1238,6 +1347,14 @@ Every 3-bit option at least doubles KL. Sub-4-bit weights join the sub-8-bit KV 
 - [x] Milestone 7 prep (§4o, read-only): tiled NF4 kernels at M = 2..8 are row-bit-identical to the M = 1 GEMV but 2.1–4.2× its time; the eager prefill path as verify is not bit-identical to graph decode (KL ≤ 5.9e-5) and is 3–4× slower at ≥ 4K. M7 needs a multi-row GEMV, an M-query split-attention kernel and a verify graph.
 - [x] Overnight go/no-go experiments (§4p): prompt-lookup M7 GO with new kernels (best n4/n3, K 7 = M 8); sub-4-bit weights NO-GO (closed); HumanEval 85.37 % byte-identical to the suite run; cold prefix restore 0.23–0.60 s; flash prefill 566 tok/s at 1.5K–2K.
 - [x] v1.1 (§4q): native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: tool`, streaming without leaked tags), Cline notes in the README.
+- [x] Milestone 7 Phase A (§4r): bit-exact batched verify engine:
+  - row-exact multi-row NF4 GEMV (M = 4: 27.9 ms for 36 layers vs 46.6 tiled);
+  - multi-query Q8 attention (each KV tile read once);
+  - batched AVX-512 certified CPU head (M = 4: 25–28 ms vs 74 sequential);
+  - a captured verify graph on the pinned pool.
+
+  At 512 / 4K / 15K, all M rows (hidden, logits, argmax) are bit-identical to sequential decode. An M = 4 verify
+  costs 1.45 / 1.40 / 1.03 × a decode step on the GPU. Peak 3,841 MiB, 0 spill. M = 8 misses the 28 ms kernel targets.
 
 ### Remaining — Speed
 1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies; budgeted pool + ring done, §4n) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
@@ -1274,6 +1391,7 @@ Every 3-bit option at least doubles KL. Sub-4-bit weights join the sub-8-bit KV 
 - Head / GPU overlap (§4j): `--overlap-rows 16384` / `--no-overlap` (`add_kv_args`, server); `bench_overlap.py [--rows N] [--steps 300] [--skip greedy sampled turns guard]` (overlap off vs on bit-exactness, ~6 min → logs/bench_overlap.{log,json}); `bench_kv_offload.py --phase speed --sampler greedy|t0.6|t0.7 [--overlap-rows N | --no-overlap]`; `NF4Decoder.spec_stats`, `drop_speculation()`.
 - Prefix cache / OpenAI API (§4k): `prefix_cache.py` (`PrefixKVCache`); server `--prefix-cache-dir kv_cache --prefix-cache-gb 4 --prefix-ram-gb 1 --prefix-min-tokens 1024 | --no-prefix-cache`; `bench_prefix_cache.py [--tokens 8192]` (GPU gate, ~3 min); `test_prefix_cache.py` (CPU unit test); `test_openai_api.py` (against a running server, ~3 min).
 - KV pool / attention grid (§4n): `--vram-budget-mib 3835`, `--kv-ring 3`, `--attn-grid live|full` (`add_kv_args`, server, `bench_kv_offload.py`; speed rows print the resident layers / ring / pool); `NF4Decoder.resident_summary()`, `_plan`, `_set_attn_grid`; `cuda_kv_offload.cpp` `graph_kernel_nodes` / `set_kernel_grid_x`; `cuda_decode_attn_ops.q8_split_fn`.
+- Verify engine (§4r): `NF4Decoder(verify_m=(4,))` / `build_decoder(..., verify_m=...)`, `verify(tokens)`, `commit(n)`, `prefetch_after_verify()`, `rewind(n)`, `can_verify(M)`; `TwoStageCPUHead.forward_batch(H, logits=False)`; kernels `decode_attention_q8_mq`, `int8_gemv_batch`, NF4 `set_multi(False)` (A/B); tests `test_nf4_multi.py`, `test_decode_attn_mq.py`, `test_cpu_lm_head.py` [batch]; gates `bench_verify.py [--ctx 512 4096 15000] [--m 4 8] [--mark-file F]` (exactness + latency, ~4 min).
 - RAM (§4m): `bench_ram.py [--max-ctx N] [--tag T]` (in-process stages, ~1 min) or `--attach-port 8000` (running server); `ReadOnlySafetensors` in `run_qwen3_nf4.py`.
 - Prefill attention (§4l): `--prefill-attn flash|fp32` (`add_kv_args`, server; default flash, in the prefix-cache fingerprint); `NF4Decoder._attend_q8_flash`; `bench_prefill_attn.py` (1,000-token bit-identity + 15,360-token KL / top-1 vs fp32 and the split3 control, ~6 min → logs/bench_prefill_attn.{log,json}); `bench_kv_offload.py --prefill-attn fp32|flash` (the parity phase needs fp32).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.

@@ -333,6 +333,258 @@ extern "C" void launch_decode_attention_q8(
     decode_attn_merge_kernel<<<n_heads, THREADS, 0, stream>>>(pos, part_m, part_l, part_acc, out, num_splits);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Multi-query decode attention for speculative verify (PROJECT_HANDOFF §4r): MQ <= 8 consecutive queries at positions
+// pos .. pos + MQ - 1 over the q8 record cache (n_rep 4). Query m attends to slots 0 .. pos + m (causal). One block per
+// (64-key piece, kv head) loads the piece's K / V once for all MQ queries; for every query it repeats the M = 1 split
+// kernel's arithmetic over that query's live keys of the piece (same per-key dot product, same max / exp-sum, same
+// in-order P.V), and the merge repeats decode_attn_merge_kernel per query with its own live piece count, so query m's
+// output is bit-identical to the M = 1 decode attention at position pos + m.
+// Workspace and partial stride come from device memory (vws[0] = float* base, vws[1] = num_splits): the verify graph
+// places them in the KV pool's spare region of the current plan and sizes the stride to the plan capacity.
+// Workspace layout: part_m [MQ * heads * ns] | part_l [MQ * heads * ns] | part_acc [MQ * heads * ns * 128].
+// ---------------------------------------------------------------------------------------------------------------
+#define MQ_REP 4
+template <int MQ>
+__global__ void __launch_bounds__(THREADS) decode_attn_split_mq_kernel(
+    const __half* __restrict__ q, const uint8_t* const* __restrict__ pp, const int64_t* __restrict__ pos,
+    const int64_t* __restrict__ vws, int n_heads, float scale, int rot_q)
+{
+    constexpr int ROWS = MQ * MQ_REP;
+    const int n_kv = gridDim.y;
+    const uint8_t* base = *pp;
+    const int8_t* Kp = reinterpret_cast<const int8_t*>(base);
+    const int8_t* Vp = reinterpret_cast<const int8_t*>(base + (size_t)n_kv * HEAD_DIM);
+    const __half* Ks = reinterpret_cast<const __half*>(base + (size_t)2 * n_kv * HEAD_DIM);
+    const __half* Vs = Ks + n_kv;
+    const size_t ts = (size_t)n_kv * 260, ss = ts / 2;           // record bytes, record halves
+    float* ws = reinterpret_cast<float*>(vws[0]);
+    const int ns = (int)vws[1];
+    float* part_m = ws;
+    float* part_l = ws + (size_t)MQ * n_heads * ns;
+    float* part_acc = ws + (size_t)2 * MQ * n_heads * ns;
+
+    const int s = blockIdx.x, kvh = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int p0 = (int)(*pos);
+    const int j0 = s * CHUNK;
+    const int head0 = kvh * MQ_REP;
+    if (j0 >= p0 + MQ) {                               // empty for every query (outside every live length)
+        return;                                        // (merges read pieces < live only)
+    }
+    const int nj_max = min(j0 + CHUNK, p0 + MQ) - j0;   // keys of the piece visible to the last query
+    auto nj_of = [&](int m) { return max(0, min(CHUNK, p0 + m + 1 - j0)); };
+
+    __shared__ float qs[ROWS][HEAD_DIM];
+    __shared__ __align__(16) float sc[ROWS][CHUNK];
+    __shared__ float mh[ROWS], lh[ROWS];
+    __shared__ float vsc[CHUNK];
+
+    for (int i = tid; i < ROWS * HEAD_DIM; i += THREADS) {
+        const int row = i / HEAD_DIM, d = i % HEAD_DIM, m = row / MQ_REP, h = row % MQ_REP;
+        qs[row][d] = __half2float(q[((size_t)m * n_heads + head0 + h) * HEAD_DIM + d]);
+    }
+    if (tid < nj_max) vsc[tid] = __half2float(Vs[(size_t)kvh + (size_t)(j0 + tid) * ss]);
+    __syncthreads();
+    if (rot_q) {
+        for (int r = warp; r < ROWS; r += THREADS / 32) {
+            float v4[4] = {qs[r][lane * 4], qs[r][lane * 4 + 1], qs[r][lane * 4 + 2], qs[r][lane * 4 + 3]};
+            fwht128_warp(v4, lane);
+#pragma unroll
+            for (int j = 0; j < 4; j++) qs[r][lane * 4 + j] = v4[j];
+        }
+        __syncthreads();
+    }
+
+    // scores. Warp w owns rows w * MQ .. w * MQ + MQ - 1 (q in registers) and walks all keys of the piece in batches of
+    // 8. Per row, each lane forms its 4-dim partial for 8 keys (the M = 1 expression), then a transposed butterfly
+    // reduces the 8 keys across lanes: offsets 16, 8, 4 halve the key set while summing lane pairs (l, l ^ off), then
+    // offsets 2 and 1 add as in the M = 1 kernel. Every key's sum pairs lanes in the M = 1 order (16, 8, 4, 2, 1), and
+    // fp32 addition is commutative, so each score is bit-identical to the M = 1 kernel's xor-shuffle reduction.
+    __shared__ float ksh[CHUNK];
+    if (tid < CHUNK) ksh[tid] = tid < nj_max ? __half2float(Ks[(size_t)kvh + (size_t)(j0 + tid) * ss]) : 0.f;
+    float qr[MQ][4];
+#pragma unroll
+    for (int i = 0; i < MQ; ++i)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) qr[i][c] = qs[warp * MQ + i][lane * 4 + c];
+    __syncthreads();                                   // ksh published
+    const int b4 = (lane >> 4) & 1, b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+    const int kslot = b4 * 4 + b3 * 2 + b2;            // key of the batch this lane holds after the transpose
+    const int8_t* Kh = Kp + (size_t)kvh * HEAD_DIM + lane * 4;
+    for (int kb = 0; kb < nj_max; kb += 8) {
+        float4 kf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int j = j0 + kb + i;
+            if (kb + i < nj_max) {
+                const char4 kc = __ldg(reinterpret_cast<const char4*>(Kh + (size_t)j * ts));
+                kf[i] = make_float4((float)kc.x, (float)kc.y, (float)kc.z, (float)kc.w);
+            } else {
+                kf[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < MQ; ++i) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                v[k] = qr[i][0] * kf[k].x + qr[i][1] * kf[k].y + qr[i][2] * kf[k].z + qr[i][3] * kf[k].w;
+            float w4[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {              // offset 16: keep keys 4 b4 .. +3
+                const float send = b4 ? v[k] : v[k + 4];
+                const float keep = b4 ? v[k + 4] : v[k];
+                w4[k] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+            }
+            float w2[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {              // offset 8
+                const float send = b3 ? w4[k] : w4[k + 2];
+                const float keep = b3 ? w4[k + 2] : w4[k];
+                w2[k] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+            }
+            float d;
+            {                                          // offset 4
+                const float send = b2 ? w2[0] : w2[1];
+                const float keep = b2 ? w2[1] : w2[0];
+                d = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+            }
+            d += __shfl_xor_sync(0xffffffffu, d, 2);
+            d += __shfl_xor_sync(0xffffffffu, d, 1);
+            if ((lane & 3) == 0 && kb + kslot < nj_max) sc[warp * MQ + i][kb + kslot] = d * ksh[kb + kslot] * scale;
+        }
+    }
+    __syncthreads();
+
+    for (int r = warp; r < ROWS; r += THREADS / 32) {
+        const int nj = nj_of(r / MQ_REP);
+        float m = -INFINITY;
+        for (int j = lane; j < nj; j += 32) m = fmaxf(m, sc[r][j]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float l = 0.f;
+        for (int j = lane; j < nj; j += 32) {
+            const float p = expf(sc[r][j] - m);
+            sc[r][j] = p * vsc[j];
+            l += p;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+        if (lane == 0) { mh[r] = m; lh[r] = l; }
+    }
+    __syncthreads();
+
+    float acc[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.f;
+    int njr[MQ];
+#pragma unroll
+    for (int m = 0; m < MQ; ++m) njr[m] = nj_of(m);
+    constexpr int VB = 16;
+    for (int jb = 0; jb < nj_max; jb += VB) {
+        float vr[VB];
+#pragma unroll
+        for (int u = 0; u < VB; ++u) {
+            const size_t off = (size_t)kvh * HEAD_DIM + (size_t)(j0 + jb + u) * ts + tid;
+            vr[u] = jb + u < nj_max ? (float)__ldg(Vp + off) : 0.f;
+        }
+#pragma unroll
+        for (int u4 = 0; u4 < VB; u4 += 4) {
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const float4 p4 = *reinterpret_cast<const float4*>(&sc[r][jb + u4]);
+                const int nj = njr[r / MQ_REP];
+                if (jb + u4 + 0 < nj) acc[r] += p4.x * vr[u4 + 0];
+                if (jb + u4 + 1 < nj) acc[r] += p4.y * vr[u4 + 1];
+                if (jb + u4 + 2 < nj) acc[r] += p4.z * vr[u4 + 2];
+                if (jb + u4 + 3 < nj) acc[r] += p4.w * vr[u4 + 3];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int m = r / MQ_REP;
+        if (njr[m] == 0) continue;                     // piece beyond query m's live length: never merged
+        const int idx = (m * n_heads + head0 + r % MQ_REP) * ns + s;
+        part_acc[(size_t)idx * HEAD_DIM + tid] = acc[r];
+        if (tid == 0) { part_m[idx] = mh[r]; part_l[idx] = lh[r]; }
+    }
+}
+
+// grid (n_heads, MQ): query m's merge = decode_attn_merge_kernel at position pos + m
+template <int MQ>
+__global__ void __launch_bounds__(THREADS) decode_attn_merge_mq_kernel(
+    const int64_t* __restrict__ pos, const int64_t* __restrict__ vws, __half* __restrict__ out, int n_heads)
+{
+    __shared__ float pm[MAX_SPLITS], pw[MAX_SPLITS];
+    __shared__ float Ms;
+    const int h = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+    const float* ws = reinterpret_cast<const float*>(vws[0]);
+    const int ns = (int)vws[1];
+    const float* part_m = ws;
+    const float* part_l = ws + (size_t)MQ * n_heads * ns;
+    const float* part_acc = ws + (size_t)2 * MQ * n_heads * ns;
+    const int live = ((int)(*pos) + m + CHUNK) / CHUNK;
+    const int base = (m * n_heads + h) * ns;
+    for (int s = tid; s < live; s += THREADS) pm[s] = part_m[base + s];
+    __syncthreads();
+    if (tid == 0) {
+        float M = -INFINITY;
+        for (int s = 0; s < live; ++s) M = fmaxf(M, pm[s]);
+        Ms = M;
+    }
+    __syncthreads();
+    const float M = Ms;
+    for (int s = tid; s < live; s += THREADS) pw[s] = expf(pm[s] - M);
+    __syncthreads();
+    float L = 0.f, acc = 0.f;
+#pragma unroll 8
+    for (int s = 0; s < live; ++s) L += part_l[base + s] * pw[s];
+#pragma unroll 8
+    for (int s = 0; s < live; ++s) acc += part_acc[(size_t)(base + s) * HEAD_DIM + tid] * pw[s];
+    out[((size_t)m * n_heads + h) * HEAD_DIM + tid] = __float2half(acc / L);
+}
+
+extern "C" size_t decode_attn_mq_ws_floats(int mq, int n_heads, int num_splits)
+{
+    return (size_t)mq * n_heads * num_splits * (2 + HEAD_DIM);
+}
+
+extern "C" const void* decode_attn_q8_mq_split_fn(int mq)
+{
+    switch (mq) {
+        case 2: return (const void*)decode_attn_split_mq_kernel<2>;
+        case 3: return (const void*)decode_attn_split_mq_kernel<3>;
+        case 4: return (const void*)decode_attn_split_mq_kernel<4>;
+        case 5: return (const void*)decode_attn_split_mq_kernel<5>;
+        case 6: return (const void*)decode_attn_split_mq_kernel<6>;
+        case 7: return (const void*)decode_attn_split_mq_kernel<7>;
+        default: return (const void*)decode_attn_split_mq_kernel<8>;
+    }
+}
+
+// q [mq, n_heads, 128] fp16; cache base read from *pp; grid_splits >= live pieces of the last query (graph-resizable)
+extern "C" void launch_decode_attention_q8_mq(
+    const __half* q, const int64_t* pp, const int64_t* pos, const int64_t* vws, __half* out, int mq, int n_heads,
+    int n_kv, int grid_splits, float scale, int rot_q, cudaStream_t stream)
+{
+    const dim3 grid(grid_splits, n_kv);
+    const uint8_t* const* p = reinterpret_cast<const uint8_t* const*>(pp);
+#define MQK(MM) do { decode_attn_split_mq_kernel<MM><<<grid, THREADS, 0, stream>>>(q, p, pos, vws, n_heads, scale, rot_q); \
+                     decode_attn_merge_mq_kernel<MM><<<dim3(n_heads, MM), THREADS, 0, stream>>>(pos, vws, out, n_heads); } while (0)
+    switch (mq) {
+        case 2: MQK(2); break;
+        case 3: MQK(3); break;
+        case 4: MQK(4); break;
+        case 5: MQK(5); break;
+        case 6: MQK(6); break;
+        case 7: MQK(7); break;
+        default: MQK(8); break;
+    }
+#undef MQK
+}
+
 extern "C" void launch_kv_store_q8(
     const __half* k, const __half* v, uint8_t* cache, const int64_t* pp, uint8_t* mirror, const int64_t* pos,
     const float* kmu, int rot_k, int n, int n_kv, cudaStream_t stream)
