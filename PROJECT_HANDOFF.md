@@ -865,6 +865,87 @@ The fp32 math path runs ~120 small SDPA calls per layer and chunk at 15K (query 
 - 15K prefill is now ~37 s; of that ~20 s is linears / copies and ~16 s attention. A custom split-precision kernel
   is no longer needed for the target. The fp32 path stays as `--prefill-attn fp32`.
 
+## 4m. Milestone 5 — host RAM diet: read-only checkpoint maps (2026-12-10)
+
+### Diagnosis (`bench_ram.py`, base = `6802897`, 16K pinned, steady = 512-token prompt + 64 greedy steps)
+| stage | RSS | private commit | what it is |
+|---|---|---|---|
+| `import torch` | 480 MiB | 1,214 MiB | torch / CUDA DLLs |
+| + CUDA context, cuBLAS | 894 | 1,763 | |
+| + `load_nf4_model` | 3,118 | **9,141** (peak **11,423**) | see below |
+| + `build_decoder` (16K pinned) | 4,404 | 10,585 | pinned `kv_host` 1,170 MiB + GPU KV slots |
+| steady decode | 4,718 | 10,989 | |
+
+- **safetensors 0.8 maps files copy-on-write** (`PAGE_WRITECOPY`, checked with `VirtualQuery`). Windows charges the
+  process commit for the whole view while any tensor of it is alive. `embed_tokens` + `lm_head` kept all of
+  `model-embed-head.safetensors` charged: **2,374 MiB**. Each layer shard (759 MiB) was charged in full while it was
+  read, which made the 11.4 GiB load peak.
+- **WDDM charges every `cudaMalloc` to the process commit** (1 GiB device allocation = +1,026 MiB private, untouched).
+  The ~3.5 GiB of GPU weights + KV slots therefore show up as host private commit. This cannot be fixed on the
+  host side.
+- Other components: INT8 scout 593 MiB (read every token), pinned KV 1,170 MiB at 16K / 2,340 MiB at 32K (must
+  stay pinned), and about 0.9 GiB of runtime overhead.
+
+### Change (`run_qwen3_nf4.py`)
+- `ReadOnlySafetensors` parses the safetensors header and maps the file with `mmap.ACCESS_READ`. `get_tensor`
+  returns zero-copy `torch.frombuffer` views.
+- `load_nf4_model` reads every shard through it:
+  - `embed_tokens` and the FP16 `lm_head` (TwoStageCPUHead `.weight`, used for the exact re-score) are file-backed
+    views with no commit charge;
+  - layer tensors go from the map straight to their GPU buffers.
+- The views are read-only. Nothing writes them: checked by grep, and a write would be an access violation.
+- Values: all 730 model tensors (CPU and GPU, plus INT8 scout, scales, perm, KV centers) are sha256-identical to
+  `6802897`.
+
+### Rejected: trimming the FP16 head from the working set
+`VirtualUnlock` on the mapped head after the INT8 scout is built moves its pages to standby. That saves RSS
+−1.07 GiB, but the re-score then costs 3–6 ms per step instead of 0.75 ms, still 3–4 ms after 256 steps:
+re-scored rows are spread out (19K distinct rows in 257 calls; the 16K most frequent tokens cover only 71 %). Decode
+was −2–3 % at 512 and head time +4–5 ms per step, so it was rejected under the core rule. Re-warming the 16K most
+frequent rows did not fix it. Mapping alone costs nothing: no trim = base timings in every 32-step window.
+
+### Results (logs/bench_ram_m5_*.json, logs/m5_server_*.log)
+| | RSS before → after | private commit before → after | system commit before → after |
+|---|---|---|---|
+| in-process, 16K pinned, steady | 4,712 → 4,719 MiB | **10,995 → 8,631 MiB (−2.31 GiB)** | 23.3 → 21.0 GiB |
+| in-process, 32K pinned, steady | 5,892 → 5,888 | **12,271 → 9,881 (−2.33 GiB)** | 24.6 → 22.2 |
+| load peak (private) | 3,877 → 3,114 | **11,423 → 6,770 (−4.5 GiB)** | |
+| idle server, 16K pinned | 4,983 → 4,963 | **11,167 → 8,775 (−2.34 GiB)** | 23.4 → 21.0 |
+| idle server, 32K pinned | 6,140 → 6,136 | **12,410 → 10,036 (−2.32 GiB)** | 24.6 → 22.3 |
+
+- RSS is unchanged. The FP16 head is resident because the INT8 scout reads every row at load and the re-score
+  needs it (see the rejected trim above). Its pages are now clean file-backed pages: under pressure Windows can
+  drop them without writing the pagefile, and private pages are what get paged out.
+- 32K initialization, system paging sampled with `Get-Counter '\Memory\Pages Output/sec'` across each run:
+  - diet: 61 and 0 pagefile pages written, minimum available 1.88–1.92 GB;
+  - base: 1,945 and 0 pages, minimum available 1.85–1.90 GB;
+  - one earlier diet run saw a 95K-page burst during the same session in which base wrote 6.1K pages. Repeats
+    were clean, so it was a system event.
+  - The machine has ~5.5 GiB available before the model starts (browser, IDE). The first run after an idle period
+    can still load slowly (40 s) on either build: cold file cache / standby repurposing.
+
+### Gates
+1. Exactness: 730 tensors bit-identical; greedy 3 × 300 (chat prompts, pinned 16K): tokens identical, max |Δlogit|
+   0.0 vs `6802897`. `bench_kv_offload.py --phase parity --prefill-attn fp32`: identical to the §4l run (tokens
+   identical, hidden states bit-equal, pinned vs none Δ 0; 0.246 / 0.256 vs the pre-§4i reference as in §4j).
+2. Speed, `bench_kv_offload.py --phase speed --offloads pinned`, interleaved diet / base:
+
+   | context | diet | base | max dedicated | spill |
+   |---|---|---|---|---|
+   | 512 | 34.34, 34.01 tok/s | 34.10, 34.12 | 3,759 MiB | 0 |
+   | 4,096 | 22.68, 23.32, 23.09, 22.81 | 24.08, 23.34, 23.16, 22.76 | 3,759 MiB | 0 |
+
+   Head time is identical (22.7 / 28.6–29.0 ms). Load is no slower (8.2 vs 8.4–8.7 s warm).
+3. `test_cpu_lm_head.py`, `test_server_api.py` and `test_openai_api.py`: ALL PASS (device VRAM 3,721 MiB).
+   `node test_web_ui.mjs`: ALL PASS on the first run. It has a **pre-existing race**: "text streams in while the
+   cursor is shown" fails whenever the 10-token turn-1 answer finishes before the poll sees it mid-stream. It fails
+   1 of 3 runs on the `6802897` server too, identically. The test is unchanged.
+
+### Next
+- The remaining reducible RSS is the FP16 head (1.19 GiB), and only at a speed cost. Alternatives: an INT8 scout
+  cached in a derived file (so the FP16 rows are never all read at load), or an OS prefetch of the re-score rows
+  (`PrefetchVirtualMemory`) right after the scout. Both need the speed gate.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -898,6 +979,7 @@ The fp32 math path runs ~120 small SDPA calls per layer and chunk at 15K (query 
 - [x] Milestone 2 (§4j): bit-exact CPU head / GPU graph overlap (speculative next step on the early guess; replay on a miss). Greedy decode **22.3 → 33.8 tok/s at 512, 18.1 → 22.1 at 4K**, server chat 20 → **29–30 tok/s**; ids + logits identical to `--no-overlap` (greedy, seeded sampling, EOS / max-token turns), 0 spill.
 - [x] Milestone 3 (§4k): persistent prefix KV cache (RAM + disk, LRU, byte-exact; 8K-token restore 0.19 s vs 30 s prefill), OpenAI-compatible `/v1/models` + `/v1/chat/completions` (stream / non-stream, stop, seed, logprobs), thinking budget `max_thinking_tokens` (API + UI).
 - [x] Milestone 4 (§4l): fused fp16 memory-efficient prefill attention for > 1,024 keys (`--prefill-attn flash`, default; `fp32` = A/B). Prefill **157 → 418 tok/s at 15K** (254 → 512 at 8K, 374 → 551 at 4K), KL vs fp32 7.6e-5 (below the split3 noise control), top-1 100 %, NIAH 5/5, ≤ 3,767 MiB, 0 spill; ≤ 1,024-token prompts bit-identical.
+- [x] Milestone 5 (§4m): read-only memory-mapped checkpoint (safetensors' copy-on-write maps were charged in full). Private commit **−2.3 GiB** (idle server 11.2 → 8.8 GiB at 16K, 12.4 → 10.0 at 32K), load peak 11.4 → 6.8 GiB, 32K pinned init without pagefile writes; weights / tokens / logits bit-identical, decode speed unchanged. RSS unchanged (head working-set trim rejected: −3 % decode).
 
 ### Remaining — Speed
 1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
@@ -931,6 +1013,7 @@ The fp32 math path runs ~120 small SDPA calls per layer and chunk at 15K (query 
 - Certified head (§4i): `calibrate_head_order.py [--packed-only]` (writes `<ckpt>/lm_head_order.safetensors`, loaded by `load_head_order`); `bench_head_cert.py [--all]` (CPU only, 4,096 cached held-out positions, exactness per sampler + escalation + guess hit rates → logs/bench_head_cert.{log,json}); `bench_kv_offload.py --phase speed --head-sampler greedy|legacy --tag T`; API `head.set_sampling(...)`, `head.early_rows` / `head.on_guess`, `cpu_lm_head_ops.topk_canonical`.
 - Head / GPU overlap (§4j): `--overlap-rows 16384` / `--no-overlap` (`add_kv_args`, server); `bench_overlap.py [--rows N] [--steps 300] [--skip greedy sampled turns guard]` (overlap off vs on bit-exactness, ~6 min → logs/bench_overlap.{log,json}); `bench_kv_offload.py --phase speed --sampler greedy|t0.6|t0.7 [--overlap-rows N | --no-overlap]`; `NF4Decoder.spec_stats`, `drop_speculation()`.
 - Prefix cache / OpenAI API (§4k): `prefix_cache.py` (`PrefixKVCache`); server `--prefix-cache-dir kv_cache --prefix-cache-gb 4 --prefix-ram-gb 1 --prefix-min-tokens 1024 | --no-prefix-cache`; `bench_prefix_cache.py [--tokens 8192]` (GPU gate, ~3 min); `test_prefix_cache.py` (CPU unit test); `test_openai_api.py` (against a running server, ~3 min).
+- RAM (§4m): `bench_ram.py [--max-ctx N] [--tag T]` (in-process stages, ~1 min) or `--attach-port 8000` (running server); `ReadOnlySafetensors` in `run_qwen3_nf4.py`.
 - Prefill attention (§4l): `--prefill-attn flash|fp32` (`add_kv_args`, server; default flash, in the prefix-cache fingerprint); `NF4Decoder._attend_q8_flash`; `bench_prefill_attn.py` (1,000-token bit-identity + 15,360-token KL / top-1 vs fp32 and the split3 control, ~6 min → logs/bench_prefill_attn.{log,json}); `bench_kv_offload.py --prefill-attn fp32|flash` (the parity phase needs fp32).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.

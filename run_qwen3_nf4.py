@@ -1,7 +1,10 @@
 """
 run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=128, fused CUDA kernels).
 
-  * embed_tokens and lm_head stay in CPU RAM, tie_word_embeddings=False is verified (separate storage).
+  * embed_tokens and lm_head stay in CPU RAM, tie_word_embeddings=False is verified (separate storage). The
+    checkpoint is read through read-only memory maps (ReadOnlySafetensors): both FP16 tables are zero-copy,
+    file-backed views (no private commit; safetensors' copy-on-write maps cost 2.32 GiB), and layer tensors go
+    straight from the map into their GPU buffers.
     lm_head is the two-stage TwoStageCPUHead (cpu_lm_head_ops.py): an INT8 scout GEMV over all rows (half the
     bytes of FP16, rows in token-frequency order from <ckpt>/lm_head_order.safetensors) picks the top --head-topk
     rows by a certified upper bound, which are re-scored exactly with the FP16 rows. Greedy and top-k sampling are
@@ -34,8 +37,11 @@ Run:  .\\run_with_msvc.bat run_qwen3_nf4.py --prompt "..." --max-new-tokens 64 [
 import argparse
 import collections
 import json
+import mmap
 import os
+import struct
 import time
+import warnings
 
 import torch
 import torch.nn as nn
@@ -94,6 +100,42 @@ DEFAULT_HEAD_GUARD = 1e-2
 FUSED = {"self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj"}
 
 
+ST_DTYPES = {"F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.int8,
+             "U8": torch.uint8, "I32": torch.int32, "I64": torch.int64}
+
+
+class ReadOnlySafetensors:
+    """A safetensors file through a read-only memory map (PROJECT_HANDOFF §4m).
+
+    safetensors' safe_open maps the file copy-on-write (PAGE_WRITECOPY), and Windows charges the process commit for
+    the WHOLE view while any tensor of it is alive: embed_tokens + lm_head kept 2.37 GB of private commit, and each
+    layer shard added its full size during the load. A read-only view (ACCESS_READ) is file-backed: no commit charge,
+    the pages count in the working set only once touched, and the OS can drop and re-read them. get_tensor returns
+    zero-copy views into the map: they must never be written (an access violation)."""
+
+    def __init__(self, path):
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            self.header = json.loads(f.read(n))
+            self.header.pop("__metadata__", None)
+            self.mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        self.base = 8 + n
+
+    def keys(self):
+        return list(self.header)
+
+    def get_tensor(self, k):
+        h = self.header[k]
+        s, e = h["data_offsets"]
+        dt = ST_DTYPES[h["dtype"]]
+        if e == s:
+            return torch.empty(h["shape"], dtype=dt)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")              # "The given buffer is not writable"
+            t = torch.frombuffer(self.mm, dtype=dt, count=(e - s) // dt.itemsize, offset=self.base + s)
+        return t.view(h["shape"])                         # frombuffer keeps the map alive
+
+
 def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True, fp16_head=False,
                    head_topk=DEFAULT_HEAD_TOPK, head_guard=DEFAULT_HEAD_GUARD, kv_center=True):
     log = print if verbose else (lambda *a, **k: None)
@@ -130,40 +172,42 @@ def load_nf4_model(checkpoint_dir=DEFAULT_CKPT, lm_head_cuda=False, verbose=True
     lut = None
     loaded = 0
     for shard in sorted(set(weight_map.values())):
-        with safe_open(os.path.join(checkpoint_dir, shard), framework="pt", device="cpu") as f:
-            for k in f.keys():
-                t = f.get_tensor(k)
-                loaded += 1
-                if k == "model.embed_tokens.weight":
-                    model.model.embed_tokens = CPUEmbeddingWrapper(t, device=CUDA_DEVICE)
-                elif k == "lm_head.weight":
-                    if lm_head_cuda:
-                        model.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False).to(CUDA_DEVICE, torch.float16)
-                        model.lm_head.weight.data.copy_(t)
-                    elif fp16_head:
-                        model.lm_head = CPUHeadWrapper(t, dtype=torch.float16)
-                    else:
-                        model.lm_head = TwoStageCPUHead(t, topk=head_topk, guard=head_guard,
-                                                        order=load_head_order(checkpoint_dir))
-                elif k == "model.norm.weight":
-                    model.model.norm.weight.data.copy_(t)
-                elif k == "nf4_lut":
-                    lut = t.float()
-                elif k.startswith("model.layers."):
-                    parts = k.split(".")
-                    li = int(parts[2])
-                    layer = model.model.layers[li]
-                    sub = ".".join(parts[3:-1])          # e.g. self_attn.qkv_proj / input_layernorm
-                    leaf = parts[-1]
-                    if sub in FUSED:
-                        mod = layer.get_submodule(sub)
-                        buf = getattr(mod, leaf)
-                        assert buf.shape == t.shape, f"{k}: {tuple(t.shape)} vs {tuple(buf.shape)}"
-                        buf.copy_(t.to(device=CUDA_DEVICE, dtype=buf.dtype))
-                    else:
-                        layer.get_submodule(sub).weight.data.copy_(t)
+        # read-only maps: embed_tokens / lm_head stay file-backed views (no private commit); layer tensors are read
+        # straight from the map into their GPU buffers (no CPU copy of the shard)
+        f = ReadOnlySafetensors(os.path.join(checkpoint_dir, shard))
+        for k in f.keys():
+            t = f.get_tensor(k)
+            loaded += 1
+            if k == "model.embed_tokens.weight":
+                model.model.embed_tokens = CPUEmbeddingWrapper(t, device=CUDA_DEVICE)
+            elif k == "lm_head.weight":
+                if lm_head_cuda:
+                    model.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False).to(CUDA_DEVICE, torch.float16)
+                    model.lm_head.weight.data.copy_(t)
+                elif fp16_head:
+                    model.lm_head = CPUHeadWrapper(t, dtype=torch.float16)
                 else:
-                    raise KeyError(f"unexpected tensor {k}")
+                    model.lm_head = TwoStageCPUHead(t, topk=head_topk, guard=head_guard,
+                                                    order=load_head_order(checkpoint_dir))
+            elif k == "model.norm.weight":
+                model.model.norm.weight.data.copy_(t)
+            elif k == "nf4_lut":
+                lut = t.float()
+            elif k.startswith("model.layers."):
+                parts = k.split(".")
+                li = int(parts[2])
+                layer = model.model.layers[li]
+                sub = ".".join(parts[3:-1])          # e.g. self_attn.qkv_proj / input_layernorm
+                leaf = parts[-1]
+                if sub in FUSED:
+                    mod = layer.get_submodule(sub)
+                    buf = getattr(mod, leaf)
+                    assert buf.shape == t.shape, f"{k}: {tuple(t.shape)} vs {tuple(buf.shape)}"
+                    buf.copy_(t.to(device=CUDA_DEVICE, dtype=buf.dtype))
+                else:
+                    layer.get_submodule(sub).weight.data.copy_(t)
+            else:
+                raise KeyError(f"unexpected tensor {k}")
     assert lut is not None, "checkpoint has no nf4_lut"
     for m in model.modules():
         if isinstance(m, NF4HadamardLinear):
