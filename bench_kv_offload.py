@@ -44,12 +44,15 @@ def gate_prompts(tok):
 
 
 OVERLAP_ROWS = None                                          # head / GPU overlap (None: the decoder default)
+PREFILL_ATTN = None                                          # prefill attention (None: the decoder default)
 
 
 def make_decoder(model, cache_len, offload, mode="graph"):
     if offload in (None, "head"):                            # pre-offload code (ref phase / speed baseline)
-        return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", overlap_rows=OVERLAP_ROWS)
-    return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", kv_offload=offload, overlap_rows=OVERLAP_ROWS)
+        return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", overlap_rows=OVERLAP_ROWS,
+                          prefill_attn=PREFILL_ATTN)
+    return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", kv_offload=offload, overlap_rows=OVERLAP_ROWS,
+                      prefill_attn=PREFILL_ATTN)
 
 
 SAMPLERS = {"t0.6": dict(temperature=0.6, top_p=0.95, top_k=20, repetition_penalty=1.05),
@@ -310,10 +313,14 @@ def main():
                          "top-k 20 (the head is told; overrides --head-sampler)")
     ap.add_argument("--overlap-rows", type=int, default=None, help="head / GPU overlap rows (default: decoder default)")
     ap.add_argument("--no-overlap", action="store_true", help="head / GPU overlap off")
+    ap.add_argument("--prefill-attn", choices=["flash", "fp32"], default=None,
+                    help="prefill attention beyond 1,024 keys (default: the decoder default, flash); the parity "
+                         "phase's stored reference was recorded with the fp32 path")
     ap.add_argument("--tag", default="", help="suffix of the log / json names")
     args = ap.parse_args()
-    global OVERLAP_ROWS
+    global OVERLAP_ROWS, PREFILL_ATTN
     OVERLAP_ROWS = 0 if args.no_overlap else args.overlap_rows
+    PREFILL_ATTN = args.prefill_attn
     os.makedirs("logs", exist_ok=True)
     name = f"logs/bench_kv_offload_{args.phase}{'_' + args.tag if args.tag else ''}"
     sys.stdout = Tee(f"{name}.log")

@@ -49,7 +49,7 @@ the tokens up to it), so a new turn only prefills the new tokens. All GPU work r
 
 Run:  .\\run_with_msvc.bat server_littlebit.py [--backend stage4|littlebit] [--port 8000] [--max-ctx 16384]
                                           [--kv-offload pinned|none] [--overlap-rows 16384 | --no-overlap]
-                                          [--prefix-cache-gb 4 | --no-prefix-cache]
+                                          [--prefix-cache-gb 4 | --no-prefix-cache] [--prefill-attn flash|fp32]
 """
 from __future__ import annotations
 
@@ -94,7 +94,9 @@ class Stage4Backend:
     label = "Qwen3-8B Stage 4 (Hadamard + NF4 G128)"
     reuse = True                                   # NF4Decoder.prefill(start=...) continues a cached prefix
 
-    def __init__(self, checkpoint_dir, max_cache_len=None, kv_offload=None, overlap_rows=None, prefix_opts=None):
+    def __init__(self, checkpoint_dir, max_cache_len=None, kv_offload=None, overlap_rows=None, prefix_opts=None,
+                 prefill_attn=None):
+        self.prefill_attn = prefill_attn
         self.ckpt, self.req_len, self.kv_offload, self.overlap_rows = checkpoint_dir, max_cache_len, kv_offload, overlap_rows
         self.prefix_opts, self.prefix = prefix_opts, None
 
@@ -106,7 +108,8 @@ class Stage4Backend:
         from run_qwen3_nf4 import build_decoder, load_nf4_model
         self.model, self.tokenizer = load_nf4_model(self.ckpt)
         self.decoder = build_decoder(self.model, self.req_len, cuda_graph=True, kv_dtype="q8",
-                                     kv_offload=self.kv_offload, overlap_rows=self.overlap_rows)
+                                     kv_offload=self.kv_offload, overlap_rows=self.overlap_rows,
+                                     prefill_attn=self.prefill_attn)
         self.capacity = self.decoder.capacity
         self.decoder.prefill(torch.arange(1000, 1040).view(1, -1))       # warm-up: tensor-core prefill path
         where = (f"pinned RAM {self.decoder.host_bytes / MIB:,.0f} MiB" if self.decoder.offload else "on the GPU")
@@ -129,6 +132,7 @@ class Stage4Backend:
         files = sorted(f for f in os.listdir(self.ckpt) if f.endswith((".json", ".safetensors")))
         parts = [file_fingerprint(os.path.join(self.ckpt, f)) for f in files]
         parts += [self.decoder.kv_layout, NF4Decoder.PREFILL_CHUNK, NF4Decoder.Q8_PER_HEAD_FROM, sorted(PREFILL_TC.items()),
+                  "prefill_attn=" + self.decoder.prefill_attn,
                   torch.__version__, torch.cuda.get_device_name(0)]
         return fingerprint(parts)
 
@@ -205,7 +209,8 @@ def make_backend(name, args):
             prefix = {"dir": args.prefix_cache_dir, "disk_gb": args.prefix_cache_gb, "ram_gb": args.prefix_ram_gb,
                       "min_tokens": args.prefix_min_tokens}
         return Stage4Backend(args.checkpoint_dir, args.max_cache_len, args.kv_offload,
-                             0 if getattr(args, "no_overlap", False) else getattr(args, "overlap_rows", None), prefix)
+                             0 if getattr(args, "no_overlap", False) else getattr(args, "overlap_rows", None), prefix,
+                             getattr(args, "prefill_attn", None))
     from littlebit_legacy import LittleBitBackend
     return LittleBitBackend()
 
@@ -814,6 +819,8 @@ def main():
                     help="head / GPU overlap: next decode step launched on the argmax of the first N frequency-ordered "
                          "scout rows (bit-identical; default 16384)")
     ap.add_argument("--no-overlap", action="store_true", help="no head / GPU overlap (A/B)")
+    ap.add_argument("--prefill-attn", choices=["flash", "fp32"], default="flash",
+                    help="Q8 prefill attention beyond 1,024 keys: fused fp16 memory-efficient SDPA (default) or fp32")
     ap.add_argument("--prefix-cache-dir", default=os.path.join(_DIR, "kv_cache"),
                     help="persistent prefix KV cache folder (gitignored kv_cache/)")
     ap.add_argument("--prefix-cache-gb", type=float, default=4.0, help="disk cap of the prefix KV cache (LRU)")

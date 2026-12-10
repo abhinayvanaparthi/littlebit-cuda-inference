@@ -811,6 +811,60 @@ the KV cache is exactly the cache of the visible text. A budget of 0 closes righ
 - Save cost scales with the context (an 8K turn writes ~600 MB). If disk wear matters, save only on idle or only
   for system prompts / long documents.
 
+## 4l. Milestone 4 — fused long-context prefill attention (`--prefill-attn flash`, 2026-12-10)
+
+### Profile (one prefill each, CUDA events around `_attend_q8`, pinned decoder)
+| prompt | prefill | attention | rest (linears, copies) | attention by key range |
+|---|---|---|---|---|
+| 8,192 | 30.5 s (269 tok/s) | 20.1 s (**66 %**) | 10.4 s | 0–4K 5.2 s, 4–8K 14.8 s |
+| 15,360 | 92.4 s (166 tok/s) | 72.4 s (**78 %**) | 20.0 s | 0–4K 5.3, 4–8K 14.8, 8–12K 25.4, 12–16K 26.9 s |
+
+The fp32 math path runs ~120 small SDPA calls per layer and chunk at 15K (query blocks of 2M fp32 scores per kv head).
+
+### Step 4a (decision: ship)
+- Flash attention is not built into this Windows torch (2.10 + cu128). Memory-efficient SDPA works for fp32 / fp16 with
+  masks, and cuDNN attention for fp16.
+- `_attend_q8_flash`, used for chunks attending to > `Q8_PER_HEAD_FROM` (1,024) keys: per kv head, the Q8 keys /
+  values are dequantized to fp16 (stride-0 expanded over the 4 query heads), the Hadamard-rotated queries go to fp16,
+  and one `EFFICIENT_ATTENTION` call runs with the causal bool mask. The kernel keeps fp32 softmax / accumulation and
+  never materializes scores.
+- Chunks with ≤ 1,024 keys keep the fp32 math path, so chat-length prompts are bit-identical to before.
+- Experiment at 15,360 tokens (896 positions ≥ 1,024, logits by the FP16 head, KL vs the fp32 path):
+
+  | path | prefill | KL mean / max | top-1 |
+  |---|---|---|---|
+  | fp32 math (reference) | 91.7 s, 167 tok/s | — | — |
+  | memory-efficient fp32 | 58.9 s, 261 tok/s | 7.0e-5 / 2.6e-3 | 99.67 % |
+  | **memory-efficient fp16 (`flash`)** | **34.9 s, 440 tok/s** | **7.6e-5 / 1.3e-2** | **100 %** |
+  | split3 linears, fp32 attention (noise control) | 135 s | 1.0e-4 / 1.1e-2 | 99.67 % |
+
+  `flash` sits at the recompute noise floor (below the control's mean), meets the decision rule (≥ 280–300 tok/s,
+  KL < 1e-3, top-1 ≥ 99.5 %), and needs no custom kernel.
+
+### Gates
+1. `bench_prefill_attn.py` (logs/bench_prefill_attn.{log,json}): 1,000-token prompt bit-identical flash vs fp32;
+   15,360 tokens: flash 434 tok/s, KL mean 7.61e-5 (by depth 4.8e-5 / 5.9e-5 / 1.1e-4 / 8.5e-5 for 1–4K / 4–8K /
+   8–12K / 12–15K), top-1 100 %; split3 control 1.03e-4, 99.67 %.
+2. Speed / VRAM (`bench_kv_offload.py --phase speed --offloads pinned`, same session; logs/…_speed_attn_{flash,fp32}.*):
+
+   | prompt | prefill fp32 → **flash** | decode (either) | max dedicated (flash / fp32) | spill |
+   |---|---|---|---|---|
+   | 4,096 | 374 → **551 tok/s** (10.9 → 7.4 s) | 25.6 tok/s | 3,759 / 3,741 MiB | 0 |
+   | 8,192 | 254 → **512 tok/s** (32.2 → 16.0 s) | 16.7–17.0 | 3,745 / 3,759 MiB | 0 |
+   | 15,360 | 157 → **418 tok/s** (97.8 → 36.7 s) | 8.7–8.8 | 3,761 / 3,767 MiB | 0 |
+
+   This session's 4K decode was 25.6 tok/s with either path. It was 22.1 in the §4j session; that is run-to-run
+   variance, probably thermal.
+3. NIAH 5/5 at 14,900 tokens with flash (logs/bench_kv_offload_niah_attn_flash.*).
+4. `bench_kv_offload.py --phase parity --prefill-attn fp32`: KV path unchanged (tokens identical, hidden states
+   bit-equal, pinned vs none Δ 0). The stored reference predates flash, so the parity phase runs with fp32.
+5. `test_server_api.py`, `test_openai_api.py`, `node test_web_ui.mjs`: ALL PASS (device VRAM 3,721 MiB).
+- The prefix-cache fingerprint includes `prefill_attn` (the KV bytes beyond 1,024 keys depend on it).
+
+### Next
+- 15K prefill is now ~37 s; of that ~20 s is linears / copies and ~16 s attention. A custom split-precision kernel
+  is no longer needed for the target. The fp32 path stays as `--prefill-attn fp32`.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -843,9 +897,10 @@ the KV cache is exactly the cache of the visible text. A budget of 0 closes righ
 - [x] Milestone 1 (§4i): certified exact CPU head (per-row bound, escalation 512 → 4096 → 16384 → full) + frequency-ordered scout + split hook. Greedy / top-k bit-identical on 4,096 held-out positions, 4K fallbacks 14/64 → 0, 4K decode 15.88 → **18.68 tok/s** (target 19.0 missed by 0.3; the rest is GPU-side). §4h PCIe-bound correction.
 - [x] Milestone 2 (§4j): bit-exact CPU head / GPU graph overlap (speculative next step on the early guess; replay on a miss). Greedy decode **22.3 → 33.8 tok/s at 512, 18.1 → 22.1 at 4K**, server chat 20 → **29–30 tok/s**; ids + logits identical to `--no-overlap` (greedy, seeded sampling, EOS / max-token turns), 0 spill.
 - [x] Milestone 3 (§4k): persistent prefix KV cache (RAM + disk, LRU, byte-exact; 8K-token restore 0.19 s vs 30 s prefill), OpenAI-compatible `/v1/models` + `/v1/chat/completions` (stream / non-stream, stop, seed, logprobs), thinking budget `max_thinking_tokens` (API + UI).
+- [x] Milestone 4 (§4l): fused fp16 memory-efficient prefill attention for > 1,024 keys (`--prefill-attn flash`, default; `fp32` = A/B). Prefill **157 → 418 tok/s at 15K** (254 → 512 at 8K, 374 → 551 at 4K), KL vs fp32 7.6e-5 (below the split3 noise control), top-1 100 %, NIAH 5/5, ≤ 3,767 MiB, 0 spill; ≤ 1,024-token prompts bit-identical.
 
 ### Remaining — Speed
-1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies) and prefill attention (O(T²), 153 tok/s at 15K) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
+1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
 2. ~~Overlap the certified head with the next GPU step~~ — done (§4j). Next: better sampling guesses (§4j Next).
 3. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
@@ -876,6 +931,7 @@ the KV cache is exactly the cache of the visible text. A budget of 0 closes righ
 - Certified head (§4i): `calibrate_head_order.py [--packed-only]` (writes `<ckpt>/lm_head_order.safetensors`, loaded by `load_head_order`); `bench_head_cert.py [--all]` (CPU only, 4,096 cached held-out positions, exactness per sampler + escalation + guess hit rates → logs/bench_head_cert.{log,json}); `bench_kv_offload.py --phase speed --head-sampler greedy|legacy --tag T`; API `head.set_sampling(...)`, `head.early_rows` / `head.on_guess`, `cpu_lm_head_ops.topk_canonical`.
 - Head / GPU overlap (§4j): `--overlap-rows 16384` / `--no-overlap` (`add_kv_args`, server); `bench_overlap.py [--rows N] [--steps 300] [--skip greedy sampled turns guard]` (overlap off vs on bit-exactness, ~6 min → logs/bench_overlap.{log,json}); `bench_kv_offload.py --phase speed --sampler greedy|t0.6|t0.7 [--overlap-rows N | --no-overlap]`; `NF4Decoder.spec_stats`, `drop_speculation()`.
 - Prefix cache / OpenAI API (§4k): `prefix_cache.py` (`PrefixKVCache`); server `--prefix-cache-dir kv_cache --prefix-cache-gb 4 --prefix-ram-gb 1 --prefix-min-tokens 1024 | --no-prefix-cache`; `bench_prefix_cache.py [--tokens 8192]` (GPU gate, ~3 min); `test_prefix_cache.py` (CPU unit test); `test_openai_api.py` (against a running server, ~3 min).
+- Prefill attention (§4l): `--prefill-attn flash|fp32` (`add_kv_args`, server; default flash, in the prefix-cache fingerprint); `NF4Decoder._attend_q8_flash`; `bench_prefill_attn.py` (1,000-token bit-identity + 15,360-token KL / top-1 vs fp32 and the split3 control, ~6 min → logs/bench_prefill_attn.{log,json}); `bench_kv_offload.py --prefill-attn fp32|flash` (the parity phase needs fp32).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.
 - Phase 1C: Q8 KV — `cuda_decode_attn.cu` (`kv_store_q8`, q8 attention), `calibrate_kv_center.py` (writes `<ckpt>/kv_key_center.safetensors`, ~2 min), `test_kv_q8.py`, `bench_nf4_kv.py [--phase parity|speed]` (parity ~10 min, speed/VRAM sweep ~5 min); flags `--kv-fp16`, `--max-cache-len` (default 2560 Q8 / 1024 FP16). TC prefill — `cuda_nf4_prefill.cu` + `_binding.cpp` (cuBLAS, builds into `build_cuda_nf4_prefill/`), `set_prefill_tc()` in `cuda_nf4_hadamard_ops.py`, `test_nf4_prefill_tc.py` (per-linear error vs fp64 + latency), `bench_nf4_prefill.py [--paths old,split3,fp16] [--kv fp16]`; flag `--no-tc-prefill`.
 - KV offload (§4h): `--kv-offload pinned|none` + `--max-ctx N` (alias `--max-cache-len`) on `run_qwen3_nf4.py`, `eval_nf4.py`, `server_littlebit.py` (`add_kv_args` / `kv_kwargs`); `cuda_kv_offload.cpp` + `cuda_kv_offload_ops.py` (pinned alloc, async memcpy, graph memcpy-node resize; builds into `build_cuda_kv_offload/`); `bench_pcie_overlap.py` (Step 1, ~10 s); `bench_kv_offload.py --phase ref|parity|speed|niah [--lens ...]` (ref must run first on the pre-change code; speed ~25 min, niah ~10 min); `test_kv_q8.py` (record layout, host mirror, pointer-table kernels).

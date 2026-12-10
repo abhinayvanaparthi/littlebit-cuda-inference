@@ -11,7 +11,9 @@ run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=1
     Hadamard of each input happens inside those launches.
   * Decode runs through NF4Decoder: a static KV cache (--max-ctx slots) and one CUDA graph, so the
     ~1,500 small launches per token replay as a single graph; attention is the fp32 cuda_decode_attn kernel.
-    Prefill is chunked into the static cache with fp32 attention (O(T) VRAM).
+    Prefill is chunked into the static cache (O(T) VRAM). Chunks attending to <= 1,024 keys use fp32 math SDPA;
+    beyond that --prefill-attn flash (default) runs one fused fp16 memory-efficient SDPA call per kv head
+    (167 -> 418-440 tok/s at 15K, KL vs fp32 at the recompute noise floor); --prefill-attn fp32 = the fp32 path.
   * KV cache (--kv-offload pinned, default): INT8 (Q8) records of all 36 layers in pinned host RAM (73.1 KiB/token,
     --max-ctx default 16384, up to 32768); the GPU keeps a 2-slot pool (65 MiB at 16384) that a copy stream fills one
     layer ahead of the compute. Bit-identical to --kv-offload none (all layers on the GPU, default 2560 tokens).
@@ -26,7 +28,7 @@ run_qwen3_nf4.py - Stage 4 inference for Qwen3-8B (randomized Hadamard + NF4 G=1
 
 Run:  .\\run_with_msvc.bat run_qwen3_nf4.py --prompt "..." --max-new-tokens 64 [--max-ctx 16384] [--kv-offload pinned|none]
                                      [--kv-fp16] [--no-cuda-graph] [--fp16-head] [--head-topk 512] [--head-guard 0.01]
-                                     [--overlap-rows 16384 | --no-overlap]
+                                     [--overlap-rows 16384 | --no-overlap] [--prefill-attn flash|fp32]
 """
 
 import argparse
@@ -68,6 +70,10 @@ DEFAULT_MAX_CTX_PINNED = 16384
 MAX_CTX_LIMIT = 32768                       # decode-attention kernel: <= 512 pieces of 64 keys
 # Head / GPU overlap (graph mode + TwoStageCPUHead): the CPU scores the first OVERLAP_ROWS frequency-ordered scout
 # rows, launches the next decode step on their argmax and finishes the head while the GPU runs (PROJECT_HANDOFF §4j).
+# Prefill attention once a chunk attends to > Q8_PER_HEAD_FROM keys: "flash" = one fp16 memory-efficient SDPA call per
+# kv head (tensor cores, fp32 softmax / accumulation), "fp32" = fp32 math SDPA in query blocks (the reference; A/B).
+# 15,360 tokens: 167 -> 440 tok/s, KL vs fp32 7.6e-5 (split3 control 1.0e-4), top-1 100 % (PROJECT_HANDOFF §4l).
+DEFAULT_PREFILL_ATTN = "flash"
 DEFAULT_OVERLAP_ROWS = 16384               # vs 8192: +1-2.6 tok/s on 300-token chat / code (hit rate +4-7 points)
 
 
@@ -238,8 +244,10 @@ class NF4Decoder:
                                                           # the probes keep failing), then probe again
 
     def __init__(self, model, max_cache_len=None, mode="graph", kv_dtype=DEFAULT_KV_DTYPE, kv_offload=None,
-                 overlap_rows=None):
+                 overlap_rows=None, prefill_attn=None):
         assert mode in ("graph", "static", "dynamic"), mode
+        self.prefill_attn = prefill_attn or DEFAULT_PREFILL_ATTN
+        assert self.prefill_attn in ("flash", "fp32"), self.prefill_attn
         # head / GPU overlap: 0 = off (--no-overlap); only the graph path with a TwoStageCPUHead speculates
         self.overlap_rows = DEFAULT_OVERLAP_ROWS if overlap_rows is None else int(overlap_rows)
         self._spec = None                     # (slot, token) of the step launched on the head's early guess
@@ -485,6 +493,8 @@ class NF4Decoder:
         bit-identical; the center needs no correction). e <= Q8_PER_HEAD_FROM: all kv heads at once (few launches,
         short prompts); longer: one kv head at a time with its n_rep query heads stacked (O(e) VRAM per head instead
         of fp32 copies of the whole cache)."""
+        if e > self.Q8_PER_HEAD_FROM and self.prefill_attn == "flash":
+            return self._attend_q8_flash(i, q, e, n, mask, scale)
         r_, d = self.n_rep, self.head_dim
         qg = q.unflatten(1, (self.n_kv, r_))                                     # [1, kv, rep, n, d] fp16 view
         kq, vq, ks, vs = q8_views(self.kv[i][:e], self.n_kv)                     # [e, kv, d] int8 / [e, kv] fp16
@@ -511,6 +521,26 @@ class NF4Decoder:
                     mb = mask[:, :, r:r + rb].expand(1, r_, rb, e).reshape(1, 1, r_ * rb, e)
                     ob = F.scaled_dot_product_attention(qb, kd, vd, attn_mask=mb, scale=scale)
                     o[:, h * r_:(h + 1) * r_, r:r + rb] = ob.view(1, r_, rb, d)
+                del kd, vd
+        return o
+
+    def _attend_q8_flash(self, i, q, e, n, mask, scale):
+        """--prefill-attn flash (chunks attending to > Q8_PER_HEAD_FROM keys): per kv head, the dequantized keys /
+        values in fp16 (stride-0 expanded over its n_rep query heads) and the Hadamard-rotated queries in fp16 go
+        through one memory-efficient SDPA call (fused QK^T / softmax / PV on tensor cores, fp32 softmax and
+        accumulation, no score matrix in memory). Not bit-identical to the fp32 path: KL at the recompute noise floor."""
+        r_, d = self.n_rep, self.head_dim
+        qg = q.unflatten(1, (self.n_kv, r_))                                     # [1, kv, rep, n, d] fp16 view
+        kq, vq, ks, vs = q8_views(self.kv[i][:e], self.n_kv)
+        o = torch.empty_like(q)
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+            for h in range(self.n_kv):
+                kd = dequantize_kv(kq[:, h], ks[:, h]).half().view(1, 1, e, d)
+                vd = dequantize_kv(vq[:, h], vs[:, h]).half().view(1, 1, e, d)
+                qb = fwht128(qg[:, h].float()).half()                            # [1, rep, n, d]
+                ob = F.scaled_dot_product_attention(qb, kd.expand(1, r_, e, d), vd.expand(1, r_, e, d),
+                                                    attn_mask=mask, scale=scale)
+                o[:, h * r_:(h + 1) * r_] = ob.to(o.dtype)
                 del kd, vd
         return o
 
@@ -766,9 +796,10 @@ class NF4Decoder:
 
 
 def build_decoder(model, max_cache_len=None, cuda_graph=True, verbose=True, kv_dtype=DEFAULT_KV_DTYPE,
-                  kv_offload=None, overlap_rows=None):
+                  kv_offload=None, overlap_rows=None, prefill_attn=None):
     dec = NF4Decoder(model, max_cache_len, "graph" if cuda_graph else "dynamic", kv_dtype=kv_dtype,
-                     kv_offload=kv_offload if cuda_graph else "none", overlap_rows=overlap_rows)
+                     kv_offload=kv_offload if cuda_graph else "none", overlap_rows=overlap_rows,
+                     prefill_attn=prefill_attn)
     if verbose:
         if cuda_graph:
             where = (f"pinned RAM {dec.host_bytes / 1024 ** 2:.0f} MiB + 2 GPU layer slots "
@@ -777,6 +808,7 @@ def build_decoder(model, max_cache_len=None, cuda_graph=True, verbose=True, kv_d
                   f"({where}), "
                   f"captured in {dec.capture_s:.1f}s; head/GPU overlap "
                   f"{f'{dec.overlap_rows} rows' if dec.overlap_rows > 0 else 'off'}; "
+                  f"prefill attention {dec.prefill_attn}; "
                   f"VRAM allocated {torch.cuda.memory_allocated() / 1024 ** 3:.2f} GiB, "
                   f"reserved {torch.cuda.memory_reserved() / 1024 ** 3:.2f} GiB")
         else:
@@ -798,13 +830,18 @@ def add_kv_args(ap):
                     help=f"head / GPU overlap: launch the next decode step on the argmax of the first N frequency-ordered "
                          f"scout rows while the CPU finishes the head (default {DEFAULT_OVERLAP_ROWS}; bit-identical)")
     ap.add_argument("--no-overlap", action="store_true", help="no head / GPU overlap (A/B)")
+    ap.add_argument("--prefill-attn", choices=["flash", "fp32"], default=DEFAULT_PREFILL_ATTN,
+                    help="Q8 prefill attention beyond 1,024 keys: fused fp16 memory-efficient SDPA (flash, default) "
+                         "or the fp32 math path (A/B)")
 
 
 def kv_kwargs(args):
     if args.kv_fp16:
         assert args.kv_offload in (None, "none"), "--kv-fp16 has no pinned-RAM mode"
-        return {"kv_dtype": "fp16", "kv_offload": "none", "overlap_rows": overlap_rows(args)}
-    return {"kv_dtype": "q8", "kv_offload": args.kv_offload, "overlap_rows": overlap_rows(args)}
+        return {"kv_dtype": "fp16", "kv_offload": "none", "overlap_rows": overlap_rows(args),
+                "prefill_attn": getattr(args, "prefill_attn", None)}
+    return {"kv_dtype": "q8", "kv_offload": args.kv_offload, "overlap_rows": overlap_rows(args),
+            "prefill_attn": getattr(args, "prefill_attn", None)}
 
 
 def overlap_rows(args):
