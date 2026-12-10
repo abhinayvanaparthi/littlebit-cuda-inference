@@ -1,249 +1,298 @@
-# LittleBit Qwen3-8B (0.55 bpw) & 2-Bit GPTQ — Custom CUDA Inference Engine & Streaming Server
+# Little Bit — Qwen3-8B on a 4 GB laptop GPU
 
-A custom CUDA C++ and PyTorch inference runtime and FastAPI Server-Sent Events (SSE) web interface designed to serve **Qwen3-8B compressed to 0.55 bits per weight** (`LittleBitLLM/littlebit-qwen3-8b-0.55bpw`) and **uniform 2-bit GPTQ** on an entry-level **4 GB VRAM laptop GPU** (NVIDIA GeForce RTX 3050 Ti Laptop).
+Little Bit is a single-model inference engine for **Qwen3-8B**. It was written from scratch for one machine: an RTX 3050 Ti Laptop GPU (4 GB, Windows WDDM), an i5-11400H (6C/12T, AVX-512) and 16 GB of DDR4-3200.
 
-Standard LLM inference frameworks (vLLM, Ollama, llama.cpp) do not support sub-1-bit latent-factorized matrix formats or custom 2-bit group quantization out of the box. This repository implements dedicated `sm_86` register-level bit-unpacking GEMM/GEMV CUDA kernels, host CPU parameter offloading wrappers, static KV caching, `torch.cuda.CUDAGraph` execution, and a layer-by-layer second-order Hessian Blocked GPTQ quantizer.
+- **Weights:** the transformer layers are quantized offline to randomized-Hadamard NF4 with GPTQ (4.125 bpw, 3.34 GiB on the GPU).
+- **Throughput:** greedy decode reaches **34.5 tok/s** at a 512-token context. Prefill runs at **418 tok/s** on a 15,360-token prompt.
+- **Context:** **16,384 tokens** by default and up to 32,768, using an INT8 (Q8) KV cache that lives in pinned host RAM.
+- **Memory:** peak dedicated VRAM is 3,833 MiB, with **0 MiB WDDM spill**.
 
----
+"Bit-exact" in this README has a narrow meaning. Every runtime optimization was gated on producing identical tokens and logits to a slower reference path:
+- the CPU `lm_head`, for greedy and top-k sampling;
+- KV offload vs the all-GPU cache;
+- CPU/GPU overlap;
+- the VRAM pool and the decode attention grid.
 
-## Benchmark Results (RTX 3050 Ti Laptop GPU — 4.00 GB VRAM)
-
-### 1. Measured Results from Repository Logs
-
-The following benchmarks were measured on a Windows 11 machine equipped with an NVIDIA GeForce RTX 3050 Ti Laptop GPU (4.00 GB VRAM, 75W TGP ceiling). All runs are recorded in [`logs/`](file:///d:/Personal%20Projects/Little%20Bit/logs).
-
-| Evaluation / Configuration | Runner Script | Context / KV Cache | Decode Speed | Prefill Time / Latency | Peak VRAM (GPU) | Reference Log |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **0.55 bpw CUDA Graph Decode (Run 1)** | `run_qwen3_cudagraph.py` | `StaticCache(512)` | **26.65 tok/s** | 542.45 ms | **1,750.2 MB** *(1.71 GB)* | [`logs/cudagraph_run1.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/cudagraph_run1.txt) |
-| **0.55 bpw CUDA Graph Decode (Run 2)** | `run_qwen3_cudagraph.py` | `StaticCache(512)` | **18.01 tok/s** | 605.15 ms | **1,750.2 MB** *(1.71 GB)* | [`logs/cudagraph_run2.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/cudagraph_run2.txt) |
-| **INT2 Stage 3 GPTQ Decode ($G=16$)** | `eval_int2.py` | `DynamicCache` | **5.18 – 6.01 tok/s** | — | **3.28 GB** *(3,312.6 MB load)* | [`logs/eval_int2.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/eval_int2.txt) |
-| **Layer-0 Numerical Accuracy Check** | `run_qwen3_cudagraph.py` | 16 tokens ($B=1$) | — | Max Abs Err: **4.83e-3** | — | [`logs/cudagraph_run1.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/cudagraph_run1.txt) |
-| **Stage 3 GPTQ Quantization (36 Layers)** | `quantize_qwen3_int2_gptq.py` | 32,768 calib tokens | — | 3,169.3 s *(52.8 min)* | **392.4 MB** | [`logs/task-954.log`](file:///d:/Personal%20Projects/Little%20Bit/logs/task-954.log) |
-
-> [!NOTE]
-> **Performance Variance on Laptop Hardware:**
-> Autoregressive decode speed for the 0.55 bpw CUDA Graph engine varies significantly between runs (**18.01 to 26.65 tokens/sec**) on the same 12-token prompt (`"Sub-1-bit quantization compresses large language models by"`, 96 tokens generated). This variance is primarily caused by dynamic laptop thermal throttling, GPU clock scaling, and power-limit constraints (75W cap, documented in [`logs/gpu.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/gpu.txt)).
+The quantized model itself is *not* identical to FP16 Qwen3-8B: mean KL 0.035 and 94.8 % top-1 agreement on held-out text (see [Limitations](#honest-limitations)).
 
 ---
 
-### 2. Development Progression (From Developer Screenshots, Not Re-Measured)
+## Headline benchmarks vs the official `Q4_K_M` GGUF
 
-The table below reflects development milestone progression recorded from developer screenshots during earlier iterative engineering phases. Early stages and the 2,048-token context window have not been re-benchmarked in the current log set.
+Both models ran on the same laptop through the same harness (`bench_official_suite.py`, lm-eval 0.4.13 task configs). They used identical prompts and few-shot samples, the same HF token ids, left-truncation to 2,048 tokens and greedy decoding.
 
-| Optimization Stage | KV Cache | Decode Speed | Peak VRAM | Speedup | Notes |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| 1. Initial Eager PyTorch + Unoptimized Kernel | Dynamic | 3.53 tok/s | ~1.70 GB | 1.00× | Dev screenshot |
-| 2. FP32 Accumulators + Tiled GEMM ($M > 1$) | Dynamic | 5.04 tok/s | 1,685.0 MB | 1.43× | Dev screenshot |
-| 3. `StaticCache` KV Pre-Allocation | 512 tokens | 8.32 tok/s | 1,750.2 MB | 2.36× | Dev screenshot |
-| 4. `torch.cuda.CUDAGraph` Decode Replay | 512 tokens | 18.02 tok/s | 1,750.2 MB | 5.10× | Dev screenshot |
-| 5. Warp-Per-Row $M == 1$ GEMV + FastAPI SSE | 512 tokens | 22.20 tok/s | 1,752.4 MB | 6.29× | Dev screenshot |
-| 6. Expanded Context Window (`StaticCache(2048)`) | 2048 tokens | 20.80 tok/s | 1,984.6 MB | 5.89× | Calculated total / dev screenshot; not re-measured in current logs |
+| | **Little Bit (Stage 4)** | **Qwen3-8B `Q4_K_M` GGUF** (llama-cpp-python 0.3.37, CUDA) |
+|---|---|---|
+| Weights on disk | 6.07 GB: 3.58 GB NF4 layers + 2.49 GB FP16 `embed_tokens` / `lm_head` | 5.03 GB |
+| Bits per weight | 4.125 on all transformer linears; 5.93 overall (FP16 embedding + head kept for the exact CPU head) | 4.91 overall (file size / 8.19 B params) |
+| Placement | all 36 layers on the GPU; embedding + head in host RAM (read-only `mmap`) | 27 of 37 layers on the GPU (`-ngl 27`, auto-tuned; ≥ 29 paged VRAM) |
+| Decode tok/s @ 2,048 ctx | 21.7 in the suite run¹ → **31.8** with the current engine² | 11.3 (13.0 during `-ngl` tuning) |
+| Prefill tok/s @ 2,048 ctx | 491 | **898** |
+| Context | **16,384** default, 32,768 max | 2,560 (suite `n_ctx`; larger not measured) |
+| Peak dedicated VRAM | 3,833 MiB current² (3,947 in the suite run¹) | 3,953 MiB |
+| WDDM shared memory | 78 MiB, flat at the idle baseline | 410–522 MiB, incl. llama.cpp's 311 MB pinned logits buffer (rest not attributed) |
+| Process peak working set (suite) | 4,261 MiB¹ | 7,710 MiB |
+| **ARC-Challenge** 25-shot, acc_norm (n = 1,172) | 66.72 | 67.49 |
+| **MMLU** 5-shot, acc (n = 570, 10 per subject) | 78.42 | 77.54 |
+| **HumanEval** (instruct) pass@1 (n = 164) | 85.37 | 82.32 |
+
+**Notes:**
+- **Accuracy differences are within noise.** Binomial standard errors are ±1.4 (ARC), ±1.7 (MMLU) and ±2.8 (HumanEval) points. Treat the two quantizations as statistically indistinguishable on these tasks.
+- **This is the `--quick` tier.** MMLU is a 570-question subset of 14,042, GSM8K was not run at this tier, and the `--full` tier has not been run.
+- **¹ The suite numbers come from the 2026-12-08 engine,** before the certified head, overlap, offload, flash prefill and VRAM pool work. That engine used an all-GPU Q8 cache of 2,560 tokens.
+  - Decode-side changes since then are bit-exact for greedy decoding.
+  - Flash prefill changes prompt KV beyond 1,024 keys at the 7.6e-5 KL noise floor, so scores were not re-measured.
+- **² Current engine:** `bench_kv_offload.py --phase speed` (wikitext prompt, 64 greedy steps, pinned 16K cache). This is a different harness from the suite's 2,048-token telemetry.
+- **No FP16 reference at this tier.** FP16 Qwen3-8B does not fit in 4 GB, so the suite runs it layer-streamed. That only completed the `--smoke` tier (5 items per task; MMLU n = 285: FP16 78.95 vs Stage 4 79.30 vs Q4_K_M 78.25), which is too small to rank.
+- **Fidelity to FP16 Qwen3-8B** on a 32 × 512 held-out split (prose / chat / code / math): mean KL 0.035, top-1 agreement 94.76 %, ΔPPL −0.21 % overall, **+1.95 % on code** (the weakest domain).
+- **WikiText perplexity is excluded.** The GPTQ calibration includes wikitext-train, so both quantized builds score *below* FP16 there.
 
 ---
 
-## VRAM Memory Budget (0.55 bpw Architecture)
+## Speed, prefill and memory, 512 → 15,360 tokens
 
-All values are reported in **Mebibytes (MiB)** based on exact tensor byte counts:
+Configuration: pinned 16,384-token Q8 cache, `--vram-budget-mib 3835`, 3-slot ring, head/GPU overlap on.
 
-| Component | Target Device | Precision / Format | Memory (MiB) | Engineering Role |
-| :--- | :---: | :---: | :---: | :--- |
-| `model.embed_tokens` | System RAM (CPU) | FP16 | **1,187.0 MiB** | Offloaded via `CPUEmbeddingWrapper`; lookups run on CPU, transferring only slice activations to CUDA |
-| 36 Packed Transformer Blocks (`V, U, V_R, U_R`) | CUDA (VRAM) | 0.55 bpw + FP16 scales | **456.8 MiB** | Packed 32-bit uint32 weights ($478,940,112\text{ bytes}$); ~464 MiB including PyTorch layer buffers and RMSNorms |
-| `lm_head` Projection | CUDA (VRAM) | FP16 | **1,187.0 MiB** | Vocabulary projection ($151,936 \times 4096 \times 2\text{ bytes}$) retained in VRAM for zero-PCIe decode logits |
-| `StaticCache(max_cache_len=512)` | CUDA (VRAM) | FP16 | **72.0 MiB** | $36\text{ layers} \times 2\text{ (K+V)} \times 1\text{ (B)} \times 8\text{ (heads)} \times 512 \times 128 \times 2\text{ bytes}$ |
-| **Measured Model Load Base VRAM** | **CUDA (VRAM)** | — | **1,652.4 MB** | Measured during model loading before cache allocation ([`logs/cudagraph_run1.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/cudagraph_run1.txt)) |
-| **Measured Peak VRAM (`StaticCache(512)`)** | **CUDA (VRAM)** | — | **1,750.2 MB** *(~1,669.1 MiB)* | Measured peak during generation including CUDA Graph buffers ([`logs/cudagraph_run1.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/cudagraph_run1.txt)) |
-| `StaticCache(max_cache_len=2048)` *(Optional / Server)* | CUDA (VRAM) | FP16 | *288.0 MiB* | $36 \times 2 \times 1 \times 8 \times 2048 \times 128 \times 2\text{ bytes}$ (extended server context) |
-| **Total VRAM with 2048 Cache** | **CUDA (VRAM)** | — | **~1,984.6 MB** *(~1,892.7 MiB)* | **Calculated total, not logged in current benchmark runs** |
+| Prompt tokens | GPU-resident KV layers³ | Greedy decode tok/s | T = 0.6 decode tok/s⁴ | Prefill tok/s, fp32 → flash⁵ | Peak dedicated VRAM | WDDM spill |
+|---|---|---|---|---|---|---|
+| 512 | 36 / 36 | **34.47** | 32.81 | 443 (≤ 1,024 keys: same path) | 3,823 MiB | 0 |
+| 2,048 | 22 / 36 | **31.83** | 25.00 | 488 (fp32; flash not measured separately) | 3,823 MiB | 0 |
+| 4,096 | 11 / 36 | **26.56** | 23.07 | 374 → **551** | 3,829 MiB | 0 |
+| 8,192 | 4 / 36 | **17.77** | 16.31 | 254 → **512** | 3,833 MiB | 0 |
+| 15,360 | 1 / 36 | **8.94** | 7.67 | 157 → **418** | 3,831 MiB | 0 |
+
+### All-GPU cache and serving
+| Item | Value |
+|---|---|
+| `--kv-offload none` (all-GPU cache, max 2,560 tokens) | 35.25 tok/s @ 512, 33.18 @ 2,048; 3,865 MiB |
+| Server chat, streamed (incl. sampling and detokenization) | 29–30 tok/s |
+
+### Prefix-cache restore (8,192-token prompt)
+| Item | Value |
+|---|---|
+| Restore from disk | **0.19 s**, 0 of 613,416,960 bytes differ |
+| Fresh prefill (measured before flash prefill) | 30.3 s |
+| Restore from the RAM tier (6,000 tokens) | 0.045 s |
+
+The disk read was probably served from the OS file cache. A cold 585 MiB NVMe read is estimated at 0.2–0.4 s.
+
+### Host memory (idle server)
+| Item | 16K context | 32K context |
+|---|---|---|
+| Private commit | 8,775 MiB | 10,036 MiB |
+| RSS | 4,963 MiB | 6,136 MiB |
+| Pinned KV | 1,170 MiB | 2,340 MiB |
+
+About 3.5 GiB of the private commit is WDDM's commit charge for GPU allocations. Under WDDM every `cudaMalloc` is charged to host commit, so this part is not host-reducible.
+
+**Methodology:**
+- Decode is `bench_kv_offload.py --phase speed --offloads pinned` (wikitext-test prompt + 64 decode steps), with `nvidia-smi` sampled at 4 Hz.
+- "Spill" is WDDM *Shared Usage* growth above the post-build baseline. Pinned host RAM counts 1:1 as shared usage, so the baseline already includes the 1,170 MiB pinned cache.
+- Rows are same-session pairs. Run-to-run variance on this laptop is several percent: 4K greedy measured 22.1–26.6 tok/s across sessions, mostly thermal and clock state.
+- ³ Resident layers keep their whole KV in the GPU pool. The rest stream over PCIe every token.
+- ⁴ T 0.6 / top-p 0.95 / top-k 20 / repetition 1.05, seeded. It is slower than greedy because the overlap's guess hits less often (67–91 % vs 92–97 %), and every miss replays a full GPU step.
+- ⁵ Prefill rows were measured in different sessions from the decode rows.
 
 ---
 
-## Custom CUDA Kernels & Architecture
+## How it works
 
+### Per-token decode pipeline
 ```text
-                  Input Activation Token X [1, 4096]
-                                 │
-                 ┌───────────────┴───────────────┐
-                 ▼                               ▼
-       Branch 1 (Main Factor)          Branch 2 (Residual Factor)
-         Scale vector v2                 Scale vector v2_R
-                 │                               │
-                 ▼                               ▼
-      Register Bit-Unpack V           Register Bit-Unpack V_R
-        (int32 -> {-1.0, +1.0})         (int32 -> {-1.0, +1.0})
-                 │                               │
-                 ▼                               ▼
-         Inner Scale (v1 * u2)           Inner Scale (v1_R * u2_R)
-                 │                               │
-                 ▼                               ▼
-      Register Bit-Unpack U           Register Bit-Unpack U_R
-        (int32 -> {-1.0, +1.0})         (int32 -> {-1.0, +1.0})
-                 │                               │
-                 ▼                               ▼
-         Scale vector u1                 Scale vector u1_R
-                 │                               │
-                 └───────────────┬───────────────┘
-                                 ▼
-                     FP32 Accumulation + Add
-                                 │
-                                 ▼
-                    Output Projection Y [1, 4096]
+ token id ──► FP16 embedding row (host, read-only mmap) ──► H2D 8 KB
+                                                             │
+ GPU: one CUDA-graph replay  ◄────────────────────────────────┘
+   for each of 36 layers:
+     RMSNorm → fused QKV NF4 GEMV (FWHT-128 inside) → q/k norm, RoPE
+     → kv_store_q8: new token → GPU slot + pinned host mirror (UVA, same kernel)
+     → Q8 split decode attention (fp32 scores / softmax / P·V; grid = live length)
+     → o_proj → RMSNorm → gate_up NF4 GEMV + SwiGLU → down_proj
+   copy stream (in the graph): non-resident layer L+2's KV prefix, pinned RAM → 3-slot GPU ring
+   final RMSNorm ──► D2H hidden state (8 KB)
+                         │
+ CPU (AVX-512, 6 threads) ▼
+   INT8 scout over 151,936 rows, frequency-ordered
+     ├─ after the first 16,384 rows: argmax guess ──► launch the next GPU step now (speculative)
+     └─ certify: exact FP16 re-score of the 512 rows with the largest upper bound;
+        escalate 4,096 → 16,384 → full FP16 head if the bound does not separate the winner
+   sampler ──► token
+     guess hit  → the next step is already running;
+     guess miss → unwind the one speculative KV slot and replay
 ```
 
-1. **Register-Level On-the-Fly Unpacking:**
-   Packed 32-bit words are loaded from global VRAM and unpacked directly inside GPU thread registers via bit-shifting and masking (`(word >> bit) & 1`). Weights are never materialized as full FP16 or FP32 matrices in global memory.
-2. **Dual Execution Paths (`sm_86`):**
-   * **Multi-Token Prefill (`M > 1`):** Tiled shared-memory GEMM kernel (`packed_binary_gemm_fp16_kernel` in [`cuda_unpack.cu`](file:///d:/Personal%20Projects/Little%20Bit/cuda_unpack.cu)) with FP32 accumulators.
-   * **Single-Token Decode (`M == 1`):** Dedicated warp-per-row GEMV kernel (`packed_binary_gemv_fp16_kernel`) featuring 8 warps per block, `smem_x[1024]` input activation caching, coalesced 128-byte global memory reads, and intra-warp `__shfl_down_sync` register reduction.
-3. **Driver Dispatch Latency Reduction via CUDA Graph:**
-   Autoregressive generation on Windows WDDM drivers suffers from substantial CPU-side kernel dispatch overhead. By capturing the single-token decode pass into `torch.cuda.CUDAGraph` using fixed static buffers, CPU launch latency is eliminated during decode.
+### Weights: randomized Hadamard + NF4 + GPTQ
+- **Format:** each linear's input is rotated by block-diagonal `H128 · diag(signs)` and the weights are quantized in the rotated space. That gives 16-level NormalFloat codes with one FP16 scale per 128 weights = **4.125 bpw**.
+- **Quantizer:** layer-by-layer GPTQ (act-order, block 128, 1 % damping, clip search) on 65,536 calibration tokens (prose / chat / Python / math). Peak quantization VRAM is 1.46 GiB; a full run takes ~25 min on this GPU.
+- **Kernels:** 4 launches per layer (fused QKV, `o_proj`, fused gate+up with a SwiGLU epilogue, `down_proj`), 144 per token. The 128-point FWHT runs inside each launch, in registers via `__shfl_xor`.
+- **Decode GEMV:** a persistent kernel with 1 block of 1,024 threads per SM. The whole rotated `x` sits in shared memory, and `uint4` weight loads are software-pipelined.
+  - The 36 layers' linears take **20.7 ms**, which is 3.58 GB at **~173 GB/s ≈ 90 %** of the GPU's 192 GB/s nominal bandwidth (128-bit GDDR6 at 12 Gbps).
+- **Prefill (≥ 17 tokens):** NF4 tiles are dequantized into an 8 MiB scratch and run through cuBLAS FP16 GEMM with FP32 accumulation.
+
+### KV cache: Q8 in pinned RAM, budgeted GPU pool, async copy ring
+- **Format:** symmetric INT8 per (layer, KV head, token) with one FP16 scale. Keys are stored as `H128 (k − μ)`, where μ is a calibrated per-head mean of the post-RoPE keys.
+  - Both transforms are exact for attention: a constant key shift doesn't change the softmax, and `(Hq)·(Hk) = q·k`. They remove the key outliers that broke plain INT8.
+  - Each token is one 2,080-byte record (73 KiB per token across 36 layers).
+  - vs an FP16 cache: held-out KL 2.9e-4, top-1 99.69 %.
+- **Offload:** all 36 layers live in one `cudaHostAlloc` block (1,170 MiB at 16K). The decode kernel writes each new token to the GPU slot and to the pinned mirror in the same launch.
+- **GPU pool:** sized from `--vram-budget-mib` (default 3,835; this GPU spills from ~3,930 MiB). At a 16K max context it is 129 MiB.
+  - The pool holds as many layers resident as fit at the current length.
+  - The remaining layers rotate through a 3-slot ring. Each copy is issued 2 layers ahead on a copy stream inside the graph and waits on per-layer events.
+  - Plans change in 512-token steps. Kernels read each layer's cache address from a device pointer table, so one captured graph serves every plan.
+- **Attention grid:** the q8 attention kernel nodes are resized to the live length before replay (`cudaGraphExecKernelNodeSetParams`). The kernel indexes partials by an argument, not `gridDim`, so this is bit-identical.
+
+### Certified CPU `lm_head` + speculative overlap
+- **Scout:** an INT8 copy of the 151,936 × 4,096 head (0.58 GiB) is scored in ~17.6 ms, at DRAM bandwidth (~36 GB/s).
+- **Per-row bound:** each row carries a precomputed `beta_i` such that the exact FP16 logit satisfies `|z_i − a_i| ≤ beta_i · ||h||`.
+  - `beta_i` comes from Cauchy–Schwarz on the quantization error, `|e_i · h| ≤ ||e_i|| · ||h||`, plus an FP32 rounding term.
+  - The empirical worst-case ratio to the bound is 0.0865.
+- **Certification:** rows are re-scored in exact FP16 in order of their upper bound `a_i + beta_i·||h||`. The result is certified once the k-th exact logit beats every unscored row's bound.
+  - Greedy and top-k samplers are therefore bit-identical to the full FP16 head: 4,096 / 4,096 held-out positions per sampler, with 0 full-head fallbacks.
+- **Frequency order:** rows are sorted by token frequency, so the first 16,384 rows hold the answer 92–97 % of the time in greedy chat / code.
+  - Their argmax launches the next GPU step before the head finishes.
+  - A miss rewrites only one KV slot and replays. Output is identical with `--no-overlap`.
+
+### Prefill, prefix cache, loading
+- **Prefill attention:** runs in 512-token chunks. Chunks attending to ≤ 1,024 keys use FP32 math SDPA (bit-identical to the original path).
+  - Longer ones use fused FP16 memory-efficient SDPA per KV head, with FP32 softmax and accumulation and no score matrix in memory.
+  - Its KL vs the FP32 path at 15K is 7.6e-5, below the 1.0e-4 recompute-noise control; top-1 is 100 %.
+- **Persistent prefix KV cache:** the exact Q8 records of every turn of ≥ 1,024 tokens are kept in a 1 GiB RAM LRU and a 4 GiB disk LRU (`kv_cache/`).
+  - Entries are keyed by `sha256(model/config fingerprint + token ids)` and matched by longest common prefix.
+  - A restore is byte-exact, and the continuation is identical to a fresh prefill.
+- **Read-only checkpoint maps:** the checkpoint is read through `mmap.ACCESS_READ` views instead of safetensors' copy-on-write maps. Windows charged those in full to private commit, so this saves −2.3 GiB of private commit and a 4.5 GiB lower load peak.
 
 ---
 
-## Stage 3: Second-Order Hessian Blocked GPTQ Quantizer (INT2)
-
-In addition to serving pre-factorized 0.55 bpw weights, this repository includes an end-to-end 2-bit quantization pipeline (`quantize_qwen3_int2_gptq.py`):
-
-1. **Sequential Streaming Quantization:**
-   * Quantizes `Qwen/Qwen3-8B` layer by layer directly onto CUDA, maintaining a peak GPU memory footprint of **392.4 MB** throughout quantization ([`logs/task-954.log`](file:///d:/Personal%20Projects/Little%20Bit/logs/task-954.log)).
-   * Accumulates exact float32 Hessian covariance matrices ($H = X^T X$) on CPU RAM using 32,768 calibration tokens (64 sequences $\times$ 512 tokens) streamed in micro-batches of 4.
-2. **Cholesky-Damped Blocked GPTQ:**
-   * Applies second-order error compensation using the inverse Hessian $H^{-1}$ stabilized with Cholesky damping ($\lambda = 0.01$).
-   * Quantizes all 7 linear projections per layer (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`) with uniform **`group_size = 16`**, packing 16 2-bit weights into each `uint32` word with per-group FP16 scale and zero-point tensors.
-   * Final quantized model is packaged into 5 safetensors shards (~5.96 GB total) in `./qwen3-8b-int2-stage3/`.
-3. **INT2 Kernel Verification:**
-   * [`test_int2_shapes.py`](file:///d:/Personal%20Projects/Little%20Bit/test_int2_shapes.py) verifies `Int2GroupLinear` against dequantized PyTorch FP32 matrix multiplication across all four Qwen3-8B projection matrix shapes:
-     * 1D decode ($M=1$): $\text{Max Abs Error} < 2 \times 10^{-3}$
-     * 2D decode ($M=1$): $\text{Max Abs Error} < 2 \times 10^{-3}$
-     * 3D prefill ($M=16$): $\text{Max Abs Error} < 6 \times 10^{-3}$ and $\text{Cosine Similarity} > 0.9999$
-   * [`benchmark_int2_stage1.py`](file:///d:/Personal%20Projects/Little%20Bit/benchmark_int2_stage1.py) and [`benchmark_int2_stage2.py`](file:///d:/Personal%20Projects/Little%20Bit/benchmark_int2_stage2.py) benchmark single-scale vs per-group CUDA kernels against FP16 baselines.
-4. **INT2 Evaluation Results ([`logs/eval_int2.txt`](file:///d:/Personal%20Projects/Little%20Bit/logs/eval_int2.txt)):**
-   * **Memory & Speed:** Loads into 3,312.6 MB VRAM with a peak generation memory of **3.28 GB** (without CUDA Graph, with `lm_head` evaluated on CPU via `CPUHeadWrapper`). Decode throughput ranges from **5.18 to 6.01 tokens/sec**.
-   * **Coherence:** Evaluated across three prompt regimes:
-     * *Prompt 1 (CPU vs GPU difference):* Generated fluent, structured bullet points (5.71 tok/s).
-     * *Prompt 2 (Python palindrome check):* Produced valid, functioning Python code and explanation (6.01 tok/s).
-     * *Prompt 3 (Sheep math riddle):* Coherent output, but failed basic arithmetic reasoning (concluded $17 - 9 = 8$ instead of the correct answer 9) (5.18 tok/s).
-     * *Repetition Bug Status:* The severe repetition collapse observed in Stage 2 RTN (`'>'>>'>'`) did not occur; output text remained coherent.
-   * **Scope:** The INT2 GPTQ path is currently CLI-only (`run_qwen3_int2.py`, `eval_int2.py`) and is **not wired into `server_littlebit.py`**.
+## Engineering decisions and negative results
+- **Sub-8-bit KV cache: rejected.** 4-bit rotated KV (Lloyd-Max, NF4, TurboQuant-style transforms) measured KL 1.2e-2–2e-2 vs Q8 at ~96 % top-1. After the Hadamard rotation K and V already sit at the 16-level SQNR bound (20–21 dB), so no 4-bit recipe can reach the 3e-3 gate. K6/V5 passed a small screen but would add only ~750 tokens over the old all-GPU Q8 limit. Q8 stays.
+- **Long-context decode is PCIe-bound, not attention-bound.** At 15K every token streams ~1.15 GB of KV at ~11.2 GB/s (one copy engine), ≈ 103 ms. The 21 ms attention kernel is hidden underneath. Further speedups need fewer bytes per token (residency, multi-token verification), not a faster kernel.
+- **Attention "v2" rewrite: dropped.** Persistent blocks, q rotated once, char4 V loads. It was bit-identical to v1 (2,448 outputs) but slower from 2K up (36 layers at 4K: 5.61 → 6.20 ms; with a 96-register cap, 7.2 ms). It was only faster at ≤ 512 tokens. Resizing the graph's grid to the live length got that win with the old kernel.
+- **Deeper ring: not worth it.** Ring 2 / 3 / 4 measured within ~1 %; the gain comes from residency.
+- **Full-model GPTAQ ("Stage 5"): failed.** A 4-layer subset showed −96 % KL. On all 36 layers, KL rose 0.035 → 0.044 and MBPP fell 11 → 9 / 20, because the correction fits calibration noise as drift compounds with depth. The checkpoint was deleted; recipes are now validated with a full-model fake-quant pass first.
+- **PyTorch memory-efficient SDPA for decode: rejected.** It rounds P to FP16, giving 2–16× the attention error of the FP32 decode kernel.
+- **Trimming the FP16 head from the working set: rejected.** It saves 1.07 GiB RSS, but scattered re-score rows then page-fault, costing 3–6 ms per step (−2–3 % decode).
+- **Batched speculative verify is not ready.** The tiled NF4 kernels at M = 2–8 are row-for-row bit-identical to the M = 1 GEMV but take 2.1–4.2× as long. The eager prefill path is not bit-identical to graph decode (KL ≤ 5.9e-5) and is 3–4× slower from 4K. See Milestone 7 below.
 
 ---
 
-## Project Structure
-
-```text
-Little Bit/
-├── cuda_unpack.cu               # 0.55 bpw CUDA kernels (tiled GEMM + warp-per-row GEMV)
-├── cuda_binding.cpp             # PyTorch ATen C++ extension bindings for 0.55 bpw kernels
-├── cuda_ops.py                  # JIT loader and forward dispatch for PackedLittleBitLinear
-├── cuda_int2_group_unpack.cu   # INT2 sm_86 CUDA register-unpacking GEMV kernel (G=16 / G=32)
-├── cuda_int2_group_binding.cpp # PyTorch ATen bindings for INT2 group-quantized GEMV
-├── cuda_int2_group_ops.py       # JIT compiler and Int2GroupLinear PyTorch module
-├── quantize_qwen3_int2_gptq.py  # Second-order Hessian Blocked GPTQ streaming quantizer
-├── run_qwen3_littlebit.py       # Eager-mode 0.55 bpw CLI runner + numerical accuracy test
-├── run_qwen3_cudagraph.py       # CUDA Graph benchmark runner (StaticCache(512))
-├── run_qwen3_int2.py            # End-to-end INT2 inference runner (supports Stage 2 & 3)
-├── eval_int2.py                 # Multi-prompt evaluation script for INT2 Stage 3 checkpoint
-├── download_weights.py          # Helper script to pre-fetch Hugging Face checkpoints
-├── server_littlebit.py          # FastAPI SSE streaming web server + dark-mode UI
-├── test_int2_shapes.py          # Numerical shape correctness test suite for Int2GroupLinear
-├── test_runtime.py              # Verification suite against Samsung LittleBit reference math
-├── packer.py                    # Binary packing utilities (LSB-first, +1.0->0, -1.0->1)
-├── run_with_msvc.bat            # MSVC + CUDA developer environment wrapper
-├── .env.example                 # Template for environment configuration
-└── logs/                        # Raw benchmark and evaluation output logs
-    ├── cudagraph_run1.txt       # Measured 26.65 tok/s benchmark run
-    ├── cudagraph_run2.txt       # Measured 18.01 tok/s benchmark run
-    ├── eval_int2.txt            # Measured INT2 Stage 3 evaluation run
-    ├── task-954.log             # Measured 392.4 MB peak VRAM GPTQ quantizer log
-    └── gpu.txt                  # NVIDIA-SMI GPU hardware status
-```
-
----
-
-## Prerequisites & Quickstart (Windows)
+## Quickstart
 
 ### Requirements
+- Windows 11, NVIDIA Ampere GPU with ≥ 4 GB (built for `sm_86`; `run_with_msvc.bat` sets `TORCH_CUDA_ARCH_LIST=8.6`).
+- Visual Studio 2022 (Build Tools or any edition) with MSVC, plus CUDA Toolkit 12.8.
+- Python 3.13 venv in `./.venv` with the tested versions: `torch 2.10.0+cu128`, `transformers 5.24.0`, `safetensors 0.8.0`, `fastapi`, `uvicorn`, `ninja`, `datasets` + `pyarrow` (calibration data).
+  - Optional: `lm-eval 0.4.13` and `llama-cpp-python 0.3.37` for the official suite.
+  - Node.js (tested 24) for the headless UI test.
+- 16 GB RAM, and ~23 GB disk (16.4 GB BF16 source + 6.1 GB checkpoint).
+- A CPU with AVX-512 is what the numbers above assume. The head dispatches at runtime to AVX2+FMA or scalar code, which is slower.
 
-* **Operating System:** Windows 11
-* **GPU:** NVIDIA GPU with Compute Capability `sm_86` or newer (Ampere / Ada / Blackwell) with $\ge 4.0\text{ GB}$ VRAM.
-* **Compiler Toolchain:** Visual Studio 2022 (Build Tools, Community, or Professional with MSVC `cl.exe`) + CUDA Toolkit 12.x + `ninja`.
-* **Python:** Python 3.11+ virtual environment (`./.venv`) with PyTorch (CUDA enabled), `transformers`, `huggingface_hub`, `safetensors`, `fastapi`, and `uvicorn`.
-* **Disk Space Requirements:**
-  * ~2.1 GB to store `LittleBitLLM/littlebit-qwen3-8b-0.55bpw`
-  * ~6.0 GB if using the Stage 3 INT2 checkpoint
-  * ~30 GB if downloading unquantized `Qwen/Qwen3-8B` and running the GPTQ quantizer locally
+All Python runs go through `run_with_msvc.bat`, which initializes the x64 MSVC environment. The CUDA/C++ extensions are JIT-compiled on first use and cached in `build_*/`.
 
----
-
-### Step 1: Pre-Download Weights
-
-Inference scripts use `local_files_only=True` to guarantee deterministic local runs. Download the weights beforehand to avoid runtime cache misses:
-
+### 1. Build the checkpoint (one time; not distributed)
 ```powershell
-# Download the 0.55 bpw LittleBit checkpoint (~2.1 GB)
-.\run_with_msvc.bat download_weights.py
-
-# Optional: Also download full Qwen3-8B unquantized shards if running GPTQ (~16 GB)
-.\run_with_msvc.bat download_weights.py --qwen3-base
+.\run_with_msvc.bat download_weights.py --qwen3-base      # Qwen/Qwen3-8B (~16 GB)
+.\run_with_msvc.bat quantize_qwen3_nf4_hadamard.py        # -> ./qwen3-8b-nf4-hadamard (~25 min, ≤ 1.46 GiB VRAM)
+.\run_with_msvc.bat calibrate_kv_center.py                # key centers for the Q8 cache (~2 min)
+.\run_with_msvc.bat calibrate_head_order.py               # token-frequency row order for the CPU head
 ```
 
----
-
-### Step 2: Launch Web UI & Streaming Server (0.55 bpw)
-
+### 2. Run the server (web UI + OpenAI-compatible API)
 ```powershell
-.\run_with_msvc.bat server_littlebit.py
+.\run_with_msvc.bat server_littlebit.py                   # http://127.0.0.1:8000/
+```
+Key flags:
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--max-ctx N` | 16384 (pinned) / 2560 (`none`) | KV slots, multiple of 64, ≤ 32,768 |
+| `--kv-offload pinned\|none` | `pinned` | Q8 cache in pinned RAM + GPU pool, or all on the GPU |
+| `--vram-budget-mib N` | 3835 | target peak dedicated VRAM; lower it if other apps use the GPU |
+| `--prefill-attn flash\|fp32` | `flash` | long-chunk prefill attention (fp32 = reference path) |
+| `--no-overlap` | off | disable the speculative head/GPU overlap (bit-identical, slower) |
+| `--kv-ring K`, `--attn-grid live\|full` | 3, `live` | A/B switches for the ring depth and attention grid |
+| `--no-prefix-cache`, `--prefix-cache-gb`, `--prefix-ram-gb` | on, 4, 1 | persistent prefix KV cache |
+| `--host`, `--port` | 127.0.0.1, 8000 | bind address |
+
+### 3. OpenAI-compatible API
+`GET /v1/models` and `POST /v1/chat/completions` support streaming and non-streaming responses, plus `temperature`, `top_p`, `max_tokens`, `stop`, `seed` and `logprobs`/`top_logprobs`.
+
+They also accept these extensions: `top_k`, `repetition_penalty`, `enable_thinking`, `max_thinking_tokens`. Reasoning is returned in `reasoning_content`. There is no authentication, so any API key string works. Only `n = 1` is supported.
+
+```bash
+# bash / Git Bash (in PowerShell, put the JSON in req.json and use: curl.exe -N ... -d "@req.json")
+curl -N http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "littlebit-stage4",
+  "messages": [{"role": "user", "content": "Is 391 prime? Answer briefly."}],
+  "stream": true,
+  "enable_thinking": true,
+  "max_thinking_tokens": 256,
+  "logprobs": true,
+  "top_logprobs": 3,
+  "max_tokens": 512
+}'
 ```
 
-Open **`http://127.0.0.1:8000`** once Uvicorn finishes warming up and capturing the CUDA Graph.
+Clients such as Continue, Open WebUI or aider can point at `http://127.0.0.1:8000/v1` as a custom OpenAI base URL. This repo tests the protocol with its own `test_openai_api.py`, not with those clients.
 
----
-
-### Step 3: Run Standalone CLI Benchmarks
-
+### 4. Verification
 ```powershell
-# 1. Benchmark 0.55 bpw with StaticCache(512) and CUDA Graph replay
-.\run_with_msvc.bat run_qwen3_cudagraph.py
-
-# 2. Benchmark INT2 Stage 3 GPTQ inference on multi-turn prompts
-.\run_with_msvc.bat eval_int2.py
-
-# 3. Run unit tests across all INT2 projection dimensions
-.\run_with_msvc.bat test_int2_shapes.py
+.\run_with_msvc.bat test_cpu_lm_head.py                   # CPU head: ISA kernels vs fp64, exact re-score, certification
+# with the server running:
+.venv\Scripts\python.exe test_server_api.py               # /api/chat streaming, multi-turn reuse, cancel, seq_len
+.venv\Scripts\python.exe test_openai_api.py               # /v1 endpoints, stop, seed, logprobs, thinking budget, VRAM
+node test_web_ui.mjs                                      # headless Chrome/Edge UI test
 ```
+Each script prints `ALL PASS`. One `test_web_ui.mjs` check ("text streams in while the cursor is shown") is racy and occasionally fails when a 10-token answer completes before the poll. Re-run it if that is the only failure.
 
-> [!TIP]
-> **First-Run JIT Compile Time:**
-> On the first run, PyTorch's `torch.utils.cpp_extension.load` compiles the CUDA C++ extensions (`cuda_unpack.cu` or `cuda_int2_group_unpack.cu`) via MSVC and `nvcc`. This compilation takes 60–120 seconds; subsequent executions load cached binaries in `<1` second.
-
-> [!NOTE]
-> **Running `test_runtime.py`:**
-> `test_runtime.py` validates bit-packing against Samsung's original reference classes. Running this test requires cloning Samsung's repository into the project root:
-> ```powershell
-> git clone https://github.com/SamsungLabs/LittleBit
-> .\run_with_msvc.bat test_runtime.py
-> ```
-> `LittleBit/` is gitignored and is not bundled with this repository.
+The deeper parity and speed benches each document their gate and expected runtime in the script header:
+- `bench_kv_offload.py --phase parity|speed|niah`
+- `bench_overlap.py`
+- `bench_head_cert.py`
+- `bench_prefill_attn.py`
+- `bench_prefix_cache.py`
+- `bench_ram.py`
 
 ---
 
-## Known Limitations
+## Repository map
+| Path | What it is |
+|---|---|
+| `run_qwen3_nf4.py` | loader (read-only maps), `NF4Decoder` (CUDA graph, Q8 KV, offload pool / ring, overlap, prefill), CLI runner |
+| `cuda_nf4_hadamard.cu` / `cuda_nf4_prefill.cu` | NF4 + FWHT decode GEMV / tiled kernels; tensor-core prefill (cuBLAS) |
+| `cuda_decode_attn.cu` | Q8/FP16 split decode attention, `kv_store_q8`, pointer-table variants |
+| `cuda_kv_offload.cpp` | pinned host block, async copies, graph memcpy / kernel node updates |
+| `cpu_lm_head.cpp`, `cpu_lm_head_ops.py` | AVX-512 / AVX2 INT8 scout, bounds, certification ladder, overlap hook |
+| `server_littlebit.py`, `web/index.html` | FastAPI server (SSE `/api/chat`, `/v1/*`), chat UI |
+| `prefix_cache.py`, `text_stream.py` | persistent prefix KV cache; UTF-8-safe streaming detokenizer |
+| `quantize_qwen3_nf4_hadamard.py`, `calib_dataset.py`, `calibrate_*.py` | quantizer, calibration data, KV-center and head-order calibration |
+| `bench_*.py`, `test_*.py` | gates and benchmarks (see each header) |
+| `bench_official_suite.py` | lm-eval suite: FP16 (layer-streamed) vs `Q4_K_M` vs Stage 4 |
+| `PROJECT_HANDOFF.md` | full engineering log: every measurement, gate and rejected experiment (§4–§4o) |
+| `littlebit_legacy.py`, `run_qwen3_int2.py`, `cuda_unpack.cu`, `cuda_int2_*` | earlier tracks: 0.55 bpw LittleBit factorization, INT2 GPTQ (superseded) |
 
-1. **No Standardized Quality Evaluation:** Neither the 0.55 bpw factorized model nor the INT2 GPTQ model has undergone formal perplexity benchmarking (e.g. WikiText-2 PPL) or academic evaluation suites (MMLU, GSM8K).
-2. **Output Quality at Extreme Compression:** At 0.55 bpw (sub-1-bit), model outputs are grammatically fluent English but lack factual and semantic grounding (sample outputs discuss unrelated concepts rather than directly answering prompts).
-3. **INT2 Speed & Server Support:** The INT2 Stage 3 implementation runs at 5–6 tokens/sec (due to un-graphed execution and CPU-offloaded `lm_head`) and is currently accessible via CLI only; it is not supported in `server_littlebit.py`.
-4. **Single-Client Server Architecture:** `server_littlebit.py` guards static CUDA Graph memory with an `asyncio.Lock()`. Concurrent client requests are serialized.
-5. **Network & Disconnect Handling:** The server does not configure CORS middleware, and client disconnects during SSE streaming do not abort in-flight CUDA kernel execution on the GPU.
-6. **Platform Scope:** Designed and verified specifically for Windows 11 with MSVC and `sm_86` or newer NVIDIA GPUs.
+Checkpoints, `logs/`, `kv_cache/` and `calib_cache/` are gitignored. The numbers above come from runs recorded in `PROJECT_HANDOFF.md`.
 
----
+## Honest limitations
+- **One model, one machine class.** The engine targets Qwen3-8B's shapes (36 layers, GQA 32/8, head_dim 128) on an Ampere `sm_86` GPU with ~4 GB, a CPU with AVX-512, and Windows/MSVC. It is not a general multi-architecture runtime and does not replace llama.cpp.
+- **Single user, batch 1.** One request runs at a time (a second gets HTTP 409). The server binds to localhost with no authentication or CORS.
+- **Quantization error is real.** Mean KL 0.035 vs FP16 and code PPL +1.95 %. On 20 MBPP / 10 GSM8K problems, Stage 4 scored 11/20 / 8/10 vs FP16's 11/20 / 10/10.
+- **Engine-level exactness has limits:**
+  - Q8 KV vs an FP16 cache costs KL 2.9e-4.
+  - Flash prefill beyond 1,024 keys differs from the FP32 path at KL 7.6e-5.
+  - `top_k = 0` (pure top-p) sampling uses a tail-mass guard instead of a certificate.
+  - API logprobs normalize with INT8 estimates for the unscored rows.
+- **Long-context decode is bandwidth-bound:** 8.9 tok/s at 15K, set by PCIe, and prefill is slower than llama.cpp's at 2K (491 vs 898 tok/s).
+- **VRAM headroom is ~95 MiB** below this GPU's spill point. Other GPU clients (browsers, games) can push it over; lower `--vram-budget-mib` if that happens.
+- **No distributed weights.** You must quantize locally from `Qwen/Qwen3-8B`.
+- **Benchmarks are single runs.** They were taken on a thermally variable laptop, and only same-session pairs are compared.
+- **Future work (Milestone 7, prompt-lookup speculative decoding)** is measured feasible but needs new kernels:
+  1. a row-exact multi-row NF4 GEMV (M ≤ 8) that streams the weights once;
+  2. an M-query Q8 split-attention kernel that reproduces the M = 1 kernel per row;
+  3. a captured verify graph per M bucket that shares one PCIe fetch across all M tokens.
 
-## Credits & Licensing
+  The payoff would be largest at 8K–16K, where one verify costs about one PCIe-bound step.
 
-* **LittleBit Method:** Samsung Research (*"LittleBit: Ultra-Low Bit Factorization for LLMs"*, NeurIPS 2025; [github.com/SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit)), licensed under [Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)](https://creativecommons.org/licenses/by-nc/4.0/).
-* **Model Checkpoint:** `LittleBitLLM/littlebit-qwen3-8b-0.55bpw` produced and published by the independent open-source **LittleBitLLM** community on Hugging Face. Model weights are downloaded directly from Hugging Face Hub and are not included in this repository.
-* **Base Architecture:** `Qwen/Qwen3-8B` by the Qwen Team (Alibaba), licensed under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0).
-* **Code Provenance:**
-  * `packer.py` adheres to the same bit-packing format and binary conventions (LSB-first, bit 0 = +1.0, bit 1 = -1.0) as Samsung's `binary_packer.py` to ensure compatibility with pre-quantized LittleBit weights.
-  * `test_runtime.py` dynamically imports modules from a separate, unvendored local clone of `SamsungLabs/LittleBit` (gitignored) for validation against reference PyTorch math.
-  * **Original Components:** All custom CUDA C++ kernels (`cuda_unpack.cu`, `cuda_int2_unpack.cu`, `cuda_int2_group_unpack.cu`), ATen extension bindings (`cuda_binding.cpp`, `cuda_int2_binding.cpp`, `cuda_int2_group_binding.cpp`), JIT loader modules (`cuda_ops.py`, `cuda_int2_ops.py`, `cuda_int2_group_ops.py`), inference engines and memory wrappers (`run_qwen3_littlebit.py`, `run_qwen3_cudagraph.py`, `run_qwen3_int2.py`), the FastAPI SSE server (`server_littlebit.py`), and the second-order Hessian Blocked GPTQ quantizer (`quantize_qwen3_int2_gptq.py`).
+## Credits
+- **Base model:** [Qwen/Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B), Qwen Team (Apache 2.0).
+- **Comparison baseline:** the official Qwen3-8B `Q4_K_M` GGUF, run with [llama.cpp](https://github.com/ggml-org/llama.cpp) via `llama-cpp-python`.
+- **Benchmarks:** [EleutherAI lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) task configs.
+- **Legacy 0.55 bpw backend:** the LittleBit method by Samsung Research ([SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit), CC BY-NC 4.0) and the `LittleBitLLM/littlebit-qwen3-8b-0.55bpw` checkpoint. Weights are downloaded from the Hugging Face Hub, not bundled.

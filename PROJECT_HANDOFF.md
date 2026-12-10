@@ -9,7 +9,7 @@
 > `git push` without asking.**
 
 ## 1. What This Project Is About
-**Little Bit** (`D:\Personal Projects\Little Bit`, branch `feat/int2-group-scales`) is a local-first, custom-quantized LLM inference engine built to run **Qwen3-8B** (normally ~16 GB in FP16) entirely offline on a **4.0 GB VRAM NVIDIA RTX 3050 Ti** laptop GPU (Intel i5 11th Gen, 16 GB RAM, Windows/PowerShell, compiled via Visual Studio 2022 `.\run_with_msvc.bat`).
+**Little Bit** (this repository, branch `feat/int2-group-scales`) is a local-first, custom-quantized LLM inference engine built to run **Qwen3-8B** (normally ~16 GB in FP16) entirely offline on a **4.0 GB VRAM NVIDIA RTX 3050 Ti** laptop GPU (Intel i5 11th Gen, 16 GB RAM, Windows/PowerShell, compiled via Visual Studio 2022 `.\run_with_msvc.bat`).
 
 The repository contains two tracks:
 1. **Legacy 0.55 bpw 1-bit Track (`server_littlebit.py`)**: Uses low-rank binary (`±1`) `U × V` factors with per-row FP16 scales (~1.94 GB VRAM, ~20–22 tok/s), limited in expressiveness because pure `±1` lacks zero and multi-level magnitudes.
