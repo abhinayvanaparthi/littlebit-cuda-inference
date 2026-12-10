@@ -35,7 +35,7 @@ The repository contains two tracks:
 - **What it did**: Rounded weights naively (Round-To-Nearest) using `group_size=16` for attention and `group_size=32` for MLP (`down_proj` had `12288 / 32 = 384` scale columns). Static VRAM was `2.62 GB`.
 - **Why it failed**: Without error compensation, tiny 2-bit rounding errors snowballed across 36 layers. Layer 35 activation standard deviation exploded to **42.89**, causing text generation to collapse into a repeating `'>'>>'>'` character loop.
 
-### Stage 3 Upgrade (`quantize_qwen3_int2_gptq.py`, commit `b19b18e`)
+### Stage 3 Upgrade (`quantize_qwen3_int2_gptq.py`, commit `23530c7`)
 - **What & Why**: Built a custom layer-by-layer **Cholesky-damped Blocked GPTQ** quantizer with **uniform `group_size=16`** across all 7 projections to stop error accumulation and recover coherent intelligence.
 - **How it was done on 4 GB VRAM**:
   - Kept layer input activations (`inps`, 256 MB FP16) in CPU RAM and streamed micro-batches of 4 sequences to GPU to accumulate float32 Hessians ($H = X^T X$) over **32,768 multi-domain calibration tokens** (64 sequences × 512 tokens). Peak quantization VRAM stayed capped at **392.4 MB** across a 52.8-minute run.
@@ -46,10 +46,10 @@ The repository contains two tracks:
   - Layer 25 activation std: `16.74 → 7.92` (**-52.7%**)
   - Layer 35 activation std: `42.89 → 25.45` (**-40.7% std / >65% variance reduction**)
 
-### Dynamic Group-Size Loader Fix (`run_qwen3_int2.py`, commit `70c66ac`)
+### Dynamic Group-Size Loader Fix (`run_qwen3_int2.py`, commit `2b8015e`)
 - **Bug**: Loading Stage 3 failed with `RuntimeError: size of tensor a (384) must match tensor b (768)` because `load_int2_model` hardcoded `group_size=32` (`384` cols) for `down_proj` instead of Stage 3's `group_size=16` (`768` cols).
 - **Modification**: Updated `load_int2_model` to inspect `*.group_size` scalars, `scales.shape`, or `metadata.uniform_g16` from `model.safetensors.index.json` upfront, added a buffer re-allocation guard, and defaulted `--checkpoint-dir` to `./qwen3-8b-int2-stage3` with fallback to Stage 2. Verified clean loads on both checkpoints.
-- **Git Hygiene (commit `6e13f43`)**: Added `qwen3-8b-int2-stage3/` to `.gitignore`.
+- **Git Hygiene (commit `8abd0a7`)**: Added `qwen3-8b-int2-stage3/` to `.gitignore`.
 
 ### Current Benchmark & Ability Evaluation (`./qwen3-8b-int2-stage3`)
 - **VRAM**: `3.23 GB` static / **`3.28 GB` peak** out of `4.00 GB`.
@@ -867,7 +867,7 @@ The fp32 math path runs ~120 small SDPA calls per layer and chunk at 15K (query 
 
 ## 4m. Milestone 5 — host RAM diet: read-only checkpoint maps (2026-12-10)
 
-### Diagnosis (`bench_ram.py`, base = `6802897`, 16K pinned, steady = 512-token prompt + 64 greedy steps)
+### Diagnosis (`bench_ram.py`, base = `5bacabb`, 16K pinned, steady = 512-token prompt + 64 greedy steps)
 | stage | RSS | private commit | what it is |
 |---|---|---|---|
 | `import torch` | 480 MiB | 1,214 MiB | torch / CUDA DLLs |
@@ -895,7 +895,7 @@ The fp32 math path runs ~120 small SDPA calls per layer and chunk at 15K (query 
   - layer tensors go from the map straight to their GPU buffers.
 - The views are read-only. Nothing writes them: checked by grep, and a write would be an access violation.
 - Values: all 730 model tensors (CPU and GPU, plus INT8 scout, scales, perm, KV centers) are sha256-identical to
-  `6802897`.
+  `5bacabb`.
 
 ### Rejected: trimming the FP16 head from the working set
 `VirtualUnlock` on the mapped head after the INT8 scout is built moves its pages to standby. That saves RSS
@@ -926,7 +926,7 @@ frequent rows did not fix it. Mapping alone costs nothing: no trim = base timing
 
 ### Gates
 1. Exactness: 730 tensors bit-identical; greedy 3 × 300 (chat prompts, pinned 16K): tokens identical, max |Δlogit|
-   0.0 vs `6802897`. `bench_kv_offload.py --phase parity --prefill-attn fp32`: identical to the §4l run (tokens
+   0.0 vs `5bacabb`. `bench_kv_offload.py --phase parity --prefill-attn fp32`: identical to the §4l run (tokens
    identical, hidden states bit-equal, pinned vs none Δ 0; 0.246 / 0.256 vs the pre-§4i reference as in §4j).
 2. Speed, `bench_kv_offload.py --phase speed --offloads pinned`, interleaved diet / base:
 
@@ -939,7 +939,7 @@ frequent rows did not fix it. Mapping alone costs nothing: no trim = base timing
 3. `test_cpu_lm_head.py`, `test_server_api.py` and `test_openai_api.py`: ALL PASS (device VRAM 3,721 MiB).
    `node test_web_ui.mjs`: ALL PASS on the first run. It has a **pre-existing race**: "text streams in while the
    cursor is shown" fails whenever the 10-token turn-1 answer finishes before the poll sees it mid-stream. It fails
-   1 of 3 runs on the `6802897` server too, identically. The test is unchanged.
+   1 of 3 runs on the `5bacabb` server too, identically. The test is unchanged.
 
 ### Next
 - The remaining reducible RSS is the FP16 head (1.19 GiB), and only at a speed cost. Alternatives: an INT8 scout
@@ -996,7 +996,7 @@ frequent rows did not fix it. Mapping alone costs nothing: no trim = base timing
 Within ~1 %: the win is residency. Ring 3 is best at 4K and leaves the copy stream slack against jitter.
 
 ### Gates
-1. **Bit-exact vs Milestone 5 (`c68dd06`)**:
+1. **Bit-exact vs Milestone 5 (`5f1e898`)**:
    - greedy 3 × 300 chat: tokens identical, max |Δlogit| 0.0;
    - seeded server sampler t0.6 and t0.7 × 3 prompts × 200 steps (146 overlap misses replayed): tokens identical,
      logits 0.0;
@@ -1030,7 +1030,7 @@ Within ~1 %: the win is residency. Ring 3 is best at 4K and leaves the copy stre
   token: multi-token verification, §4h Next / Milestone 7) is the remaining lever.
 
 ## 4o. Milestone 7 prep — multi-token verify feasibility (#6 prompt-lookup speculation; read-only, 2026-12-10)
-A microbenchmark on `bba5e7a` (scratch script, no engine edits): the existing kernels and the eager
+A microbenchmark on `1cab904` (scratch script, no engine edits): the existing kernels and the eager
 `_prefill_static(start=ctx)` path used as an M-token verify on the pinned 16K decoder.
 
 1. **Linears are row-exact.** For every layer-0 and layer-35 linear (qkv, o, gate_up SwiGLU, down), 3 inputs each:
