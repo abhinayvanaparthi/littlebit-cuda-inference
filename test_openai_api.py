@@ -13,8 +13,12 @@ RUNNING server_littlebit.py (default http://127.0.0.1:8000, Stage 4 backend, def
       /api/reset (the injected tokens left the KV cache consistent)
   [8] prefix KV cache: a ~1.6K-token prompt, /api/reset (live cache forgotten), the same prompt again -> restored from
       the prefix cache (usage.prompt_tokens_details.cached_tokens), identical greedy answer
-  [9] device VRAM < 3,850 MiB (the pinned GPU KV pool fills --vram-budget-mib 3835; PROJECT_HANDOFF §4n)
-Run:  .venv\\Scripts\\python.exe test_openai_api.py [--url http://127.0.0.1:8000]      (~3 min, prints ALL PASS)
+  [10] tool calling: (a) a get_weather call, non-streaming and streamed (valid JSON arguments, no leaked tag,
+       finish_reason tool_calls); (b) 2-turn agent loop: turn 2 (assistant tool_calls + tool result) reuses turn 1's
+       prompt KV, answers from the result, equals the same turn after /api/reset; a renamed tool re-prefills and calls
+       the new name; (c) tool_choice {function} forces that call; tool_choice none + max_thinking_tokens
+  [11] device VRAM < 3,850 MiB (the pinned GPU KV pool fills --vram-budget-mib 3835; PROJECT_HANDOFF §4n)
+Run:  .venv\\Scripts\\python.exe test_openai_api.py [--url http://127.0.0.1:8000]      (~4 min, prints ALL PASS)
 """
 import argparse
 import json
@@ -160,8 +164,81 @@ def main():
     check(r1["choices"][0]["message"]["content"] == r2["choices"][0]["message"]["content"],
           "identical greedy answer after the restore")
 
+    # ---- native tool calling (Qwen3 <tool_call> blocks -> OpenAI tool_calls)
+    tools = [{"type": "function", "function": {
+                "name": "get_weather", "description": "Get the current weather for a city.",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}},
+                               "required": ["city"]}}},
+             {"type": "function", "function": {
+                "name": "read_file", "description": "Read a text file from the workspace.",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+    qw = [{"role": "system", "content": "You are a helpful assistant. Use the tools when they help."},
+          {"role": "user", "content": "What is the weather in Paris right now?"}]
+    r = complete(messages=qw, tools=tools, temperature=0, max_tokens=200)
+    c = r["choices"][0]
+    calls = c["message"].get("tool_calls") or []
+    args = [json.loads(x["function"]["arguments"]) for x in calls]
+    print(f"[10a] tool call: {[(x['function']['name'], x['function']['arguments']) for x in calls]}, content "
+          f"{c['message']['content']!r}, {c['finish_reason']}")
+    check(len(calls) >= 1 and calls[0]["function"]["name"] == "get_weather" and "paris" in args[0].get("city", "").lower()
+          and calls[0]["id"].startswith("call_") and calls[0]["type"] == "function", "non-streaming tool call, JSON args")
+    check(c["finish_reason"] == "tool_calls" and "tool_call" not in (c["message"]["content"] or ""),
+          "finish_reason tool_calls, no tag in content")
+    chunks, done = stream(messages=qw, tools=tools, temperature=0, max_tokens=200)
+    scont = "".join(ch["choices"][0]["delta"].get("content") or "" for ch in chunks if ch.get("choices"))
+    scalls = [tc for ch in chunks if ch.get("choices") for tc in ch["choices"][0]["delta"].get("tool_calls") or []]
+    sfin = [ch["choices"][0]["finish_reason"] for ch in chunks if ch.get("choices") and ch["choices"][0]["finish_reason"]]
+    print(f"[10a] streamed: {len(chunks)} chunks, content {scont!r}, calls "
+          f"{[(x['index'], x['function']['name'], x['function']['arguments']) for x in scalls]}, finish {sfin}")
+    check(done and sfin == ["tool_calls"] and "<" not in scont and
+          [(x["function"]["name"], x["function"]["arguments"]) for x in scalls] ==
+          [(x["function"]["name"], x["function"]["arguments"]) for x in calls] and
+          [x["index"] for x in scalls] == list(range(len(scalls))), "streamed tool calls == non-streaming, no leaked tag")
+
+    # 2-turn agent loop: turn 2 reuses the KV of turn 1's prompt (system + tools + user)
+    p1 = r["usage"]["prompt_tokens"]
+    hist = qw + [{"role": "assistant", "content": None, "tool_calls": calls[:1]},
+                 {"role": "tool", "tool_call_id": calls[0]["id"] if calls else "call_0", "name": "get_weather",
+                  "content": json.dumps({"city": "Paris", "temperature_c": 18, "sky": "light rain"})}]
+    r2 = complete(messages=hist, tools=tools, temperature=0, max_tokens=120)
+    c2, u2 = r2["choices"][0], r2["usage"]
+    http("/api/reset", {})
+    r3 = complete(messages=hist, tools=tools, temperature=0, max_tokens=120)
+    print(f"[10b] turn 2: prompt {u2['prompt_tokens']} tok, reused {u2['prompt_tokens_details']['cached_tokens']} "
+          f"(turn 1 prompt {p1}) -> {c2['message']['content']!r}, {c2['finish_reason']}")
+    check(u2["prompt_tokens_details"]["cached_tokens"] >= p1 - 8, "turn 2 hit the KV of turn 1's prompt")
+    check("18" in (c2["message"]["content"] or "") and c2["finish_reason"] == "stop" and not c2["message"].get("tool_calls"),
+          "turn 2 answers from the tool result")
+    check(c2["message"]["content"] == r3["choices"][0]["message"]["content"], "turn 2 identical without prefix reuse")
+    renamed = [dict(tools[0], function=dict(tools[0]["function"], name="weather_now")), tools[1]]
+    r4 = complete(messages=qw, tools=renamed, temperature=0, max_tokens=200)
+    c4 = r4["choices"][0]
+    print(f"[10b] changed schema: reused {r4['usage']['prompt_tokens_details']['cached_tokens']} of "
+          f"{r4['usage']['prompt_tokens']} -> {[x['function']['name'] for x in c4['message'].get('tool_calls') or []]}")
+    check(r4["usage"]["prompt_tokens_details"]["cached_tokens"] < r4["usage"]["prompt_tokens"] - 50 and
+          [x["function"]["name"] for x in c4["message"].get("tool_calls") or []][:1] == ["weather_now"],
+          "a changed tool schema re-prefills from the change and calls the new name")
+
+    # tool_choice: named function forces a call; none + thinking budget = plain reasoning + answer
+    r5 = complete(messages=[{"role": "user", "content": "Show me what is in notes.txt."}], tools=tools,
+                  tool_choice={"type": "function", "function": {"name": "read_file"}}, temperature=0, max_tokens=80)
+    c5 = r5["choices"][0]
+    calls5 = c5["message"].get("tool_calls") or []
+    print(f"[10c] forced read_file: {[(x['function']['name'], x['function']['arguments']) for x in calls5]}, {c5['finish_reason']}")
+    check(calls5 and calls5[0]["function"]["name"] == "read_file" and "path" in json.loads(calls5[0]["function"]["arguments"])
+          and c5["finish_reason"] == "tool_calls", "tool_choice {function: read_file} -> that call")
+    r6 = complete(messages=qw, tools=tools, tool_choice="none", enable_thinking=True, max_thinking_tokens=32,
+                  max_tokens=200, seed=5)
+    c6 = r6["choices"][0]
+    rt6 = r6["usage"]["completion_tokens_details"]["reasoning_tokens"]
+    print(f"[10c] tool_choice none + thinking budget 32: {rt6} reasoning tokens, content "
+          f"{(c6['message']['content'] or '')[:80]!r}, {c6['finish_reason']}")
+    check(not c6["message"].get("tool_calls") and 0 < rt6 <= 32 and (c6["message"]["content"] or "").strip() and
+          "tool_call" not in c6["message"]["content"] and "think>" not in c6["message"]["content"] and
+          c6["finish_reason"] in ("stop", "length"), "tool_choice none + max_thinking_tokens: no call, capped reasoning")
+
     info = json.loads(http("/api/info"))
-    print(f"[9] device VRAM {info['vram_device_used_mib']} MiB; {info['detail']}")
+    print(f"[11] device VRAM {info['vram_device_used_mib']} MiB; {info['detail']}")
     check(info["vram_device_used_mib"] is None or info["vram_device_used_mib"] < 3850, "device VRAM < 3,850 MiB")
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
 

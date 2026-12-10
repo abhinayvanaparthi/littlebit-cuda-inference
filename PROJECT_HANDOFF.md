@@ -1083,6 +1083,123 @@ Feasible, but not with the existing kernels:
 Expected long-context win: 8K–16K decode is PCIe-bound (~106 ms/step at 15K), so a verify of M tokens costs ≈ one
 step. Short-context win depends on (a).
 
+## 4p. Overnight go/no-go experiments on v1.0 (2026-12-10, untracked `experiments/v1_next/`)
+One master runner (`experiments/v1_next/run_overnight.py`, ~126 min total, every engine run ≤ 3,857 MiB peak, 0
+spill; report `experiments/v1_next/OVERNIGHT_REPORT.md`). No tracked file was changed by the run. The folder is
+deliberately not committed.
+
+### Exp 1 — prompt-lookup acceptance (simulation on real v1.0 outputs) → **M7 GO, with new kernels only**
+- Workloads, 5 prompts each, 256 new tokens, greedy and seeded T 0.6:
+  - code edit (~1.2K-token Python files from this repo, small refactors);
+  - RAG (4K–12K-token slices of this handoff + a question);
+  - JSON extraction (1.2K-token README slices);
+  - open chat (control).
+- Drafts: the most recent earlier occurrence of the last n tokens (n = 2 / 3 / 4) in prompt + output proposes K = 3
+  or 7 tokens (verify window M = 4 / 8). Acceptance = the longest prefix matching the real output.
+- Cost model: M7 kernels = graph M = 1 time × (1 + 0.05 (M − 1)) + 24 ms CPU head (not overlapped). "Today" uses
+  the §4o eager verify times.
+- Gated policy: speculate only when a draft fires.
+
+| Workload (greedy) | Best | Draft fires | Accepted per verify | M7 kernels @ 512 / 4K / 15K | Today's kernels |
+|---|---|---|---|---|---|
+| code edit | n4 K7 | 31.8 % | 5.66 | +105 / +108 / +142 % | +37 / +6 / +28 % |
+| RAG | n4 K7 | 17.4 % | 3.33 | +32 / +33 / +45 % | +1 / −16 / −4 % |
+| JSON | n3 K7 | 35.9 % | 2.56 | +34 / +36 / +62 % | −12 / −32 / −18 % |
+| chat | n4 K7 | 2.1 % | 2.12 | +2 / +2 / +3 % | −2 / −6 / −3 % |
+
+- T 0.6 is close: code +100–134 %, RAG +25–40 %, JSON +23–49 %.
+- **K = 7 (M = 8) wins on every workload.** Break-even accepted tokens per verify under the M7 model: 0.94 / 0.86 /
+  0.30 (M4) and 1.14 / 1.07 / 0.49 (M8) at 512 / 4K / 15K.
+
+### Exp 2 — sub-4-bit weights, all 36 layers, layer-streamed KL vs FP16 → **closed, NO-GO**
+Each variant was re-quantized from BF16 with GPTQ (shared Hessians from 128 × 512 calibration tokens). It was scored
+on the 32 × 512 held-out split with `blame_nf4_layers.score_variants`. GO rule: KL ≤ Stage 4 + max(0.002, method gap)
+and top-1 ≥ Stage 4 − 0.3 pt.
+
+| Variant | bpw | VRAM Δ | KL | top-1 | Verdict |
+|---|---|---|---|---|---|
+| Stage 4 (checkpoint, reproduced) | 4.125 | — | 0.0350 | 94.75 % | ref |
+| NF4 re-quantized by this script (method control) | 4.125 | — | 0.0355 | — | gap +0.0005 |
+| Stage 4 + 8-bit double-quantized scales (lin / log) | 4.064 | −51 MiB | 0.0355 / 0.0356 | 94.77 % | GO (not worth a format change) |
+| NF3 / Lloyd-Max 3-bit LUT | 3.125 | −828 MiB | 0.120 / 0.120 | 89.7 % | NO-GO |
+| 2D / 4D k-means VQ | 3.125 | −828 MiB | 0.099 / 0.097 | 90.4 % (4D) | NO-GO |
+| mixed 3/4-bit (blame-ranked units) | 3.739 / 3.497 | −320 / −520 MiB | 0.062 / 0.081 | 92.7 / 91.5 % | NO-GO |
+
+Every 3-bit option at least doubles KL. Sub-4-bit weights join the sub-8-bit KV cache (§4g) as closed.
+
+### Exp 3 — v1.0 stress
+- **5 facts in a ~14.2K-token document** (at 0 / 25 / 50 / 75 / 100 % depth, greedy, thinking off):
+  all 5 recalled in 4 / 5 trials, insertion order 4 / 5, a 3-hop chain 0 / 5 (one trial named the right person but
+  no code). Multi-hop reasoning over long context is weak without thinking.
+- **Flash vs fp32 prefill**, median of 3:
+
+  | Tokens | fp32 → flash tok/s | KL (positions ≥ 1,024) | top-1 |
+  |---|---|---|---|
+  | 1,024 | 514 → 536 | 0 (bit-identical) | 100 % |
+  | 1,536 | 509 → 566 | 5.9e-5 | 99.61 % |
+  | 2,048 | 479 → 566 | 6.9e-5 | 99.51 % |
+
+- **Prefix-cache restore**, 3 runs each:
+
+  | Tokens | Fresh prefill | Warm restore | Cold restore (`FILE_FLAG_NO_BUFFERING`) |
+  |---|---|---|---|
+  | 8K (585 MiB) | 16.3 s | 0.14 s | 0.23–0.30 s |
+  | 15K (1,097 MiB) | 35.9 s | 0.27–0.30 s | 0.46–0.60 s |
+
+  Restored bytes, logits and 8 greedy steps all matched exactly.
+
+### Exp 4 — HumanEval on the v1.0 engine
+- All 164 problems: **85.37 %** (140 / 164). All 164 completions are byte-identical to the 2026-12-08 suite run, so
+  the post-suite engine changes kept greedy code generation exact. 30.0 tok/s, 3,829 MiB peak, 0 spill.
+- FP16 reference (Stage 4 draft + layer-streamed FP16 verify) measured 76 s/problem, which projects to 3.5 h for
+  all 164. It therefore ran the stratified 32-problem slice (0, 5, …, 155):
+  - FP16 25 / 32 vs v1.0 29 / 32;
+  - both pass 24, both fail 2, v1.0-only 5, FP16-only 1;
+  - McNemar p = 0.22, not significant.
+- The FP16 run's 186 MiB shared-memory growth is the drafter's pinned 2,560-slot KV cache (183 MiB), not spill.
+
+## 4q. v1.1 — native OpenAI tool calling (2026-12-10)
+### Design (`server_littlebit.py`)
+- **Request:** `tools` + `tool_choice` on `/v1/chat/completions`.
+  - Messages may carry assistant `tool_calls` (arguments as a JSON string or an object) and `role: "tool"` results
+    (`tool_call_id`, `name`, `content`).
+  - `ChatRequest` / `Message` gained `tools`, `tool_force`, `tool_calls`, `tool_call_id`, `name` and
+    `reasoning_content`. The last message may now be a tool result.
+- **Prompt:** `apply_chat_template(..., tools=...)` renders the schemas into the system turn (Qwen3 template).
+  - They are therefore part of the token ids that the live-prefix reuse and the persistent prefix cache match.
+  - A changed schema diverges at its first differing token, so stale KV is never reused.
+  - The template drops turn 1's empty `<think>` block when it renders the assistant tool-call message in turn 2, so
+    turn 2 reuses everything up to `<|im_start|>assistant\n` (235 of 239 tokens in the test).
+- **tool_choice:**
+  - `auto` is the default when tools are given.
+  - `none` leaves the tools out of the prompt and parses nothing.
+  - `required` and `{function: {name}}` inject `<tool_call>\n` (plus `{"name": "<fn>", "arguments":` for a named
+    function) through the thinking-budget injection path: not sampled, no RNG use, committed like generated tokens.
+  - Without thinking, the injection happens at the first answer token. With thinking, it happens after `</think>`
+    (after the budget's injected `</think>\n\n` too).
+  - The named prefix stops before the space, so the model's own BPE merge ` {"` follows.
+- **Output:** `ToolCallParser` splits the answer text into content and `<tool_call>` blocks. Each block's JSON
+  becomes an OpenAI call (`call_<24 hex>`, `type: function`, `arguments` as a JSON string).
+  - Whitespace before a call and a tail that may begin `<tool_call>` are held back, so partial tags never reach
+    `delta.content`.
+  - Malformed JSON is returned as content, tags included.
+  - A block cut off by `max_tokens` is parsed if its JSON is complete.
+  - Streaming sends each call whole in one `delta.tool_calls` chunk with its `index`.
+  - `finish_reason` is `tool_calls` when at least one call parsed and generation stopped on `<|im_end|>`.
+  - `/api/chat` (web UI) is unchanged.
+
+### Gates (server default flags, fresh start)
+- `test_openai_api.py` ALL PASS, including the new [10a]–[10c]:
+  - a greedy `get_weather` call, non-streaming and streamed identically;
+  - 2-turn agent loop: 235 / 239 tokens reused, answer from the tool result, identical after `/api/reset`;
+  - a renamed tool reused 64 / 239 tokens and called the new name;
+  - a forced `read_file` call;
+  - `tool_choice: none` + `max_thinking_tokens` 32: no call, 32 reasoning tokens.
+- Ad hoc: `required` with thinking on (budgets 24 and 0) and with thinking off: all `tool_calls`.
+- `test_server_api.py`, `node test_web_ui.mjs` and `test_cpu_lm_head.py`: ALL PASS.
+- Device peak 3,829 MiB (nvidia-smi, 1 s polling across all suites), WDDM shared usage flat at the post-load
+  baseline: **0 spill**.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -1119,6 +1236,8 @@ step. Short-context win depends on (a).
 - [x] Milestone 5 (§4m): read-only memory-mapped checkpoint (safetensors' copy-on-write maps were charged in full). Private commit **−2.3 GiB** (idle server 11.2 → 8.8 GiB at 16K, 12.4 → 10.0 at 32K), load peak 11.4 → 6.8 GiB, 32K pinned init without pagefile writes; weights / tokens / logits bit-identical, decode speed unchanged. RSS unchanged (head working-set trim rejected: −3 % decode).
 - [x] Milestone 6 (§4n): GPU KV pool sized from `--vram-budget-mib 3835` (129 MiB at 16K, was 65): resident layers 36 / 28 / 12 / 4 at 512 / 2K / 4K / 8K, `--kv-ring 3` copy ring (2 layers ahead), decode attention grid resized to the live length in the graph. Bit-exact vs M5; greedy 4K **25.4 → 26.6**, 8K **16.8 → 17.8** tok/s (T 0.6 +4–5 %), ≤ 3,833 MiB, 0 spill. Persistent-block / char4 attention v2: bit-exact but slower from 2K, rejected.
 - [x] Milestone 7 prep (§4o, read-only): tiled NF4 kernels at M = 2..8 are row-bit-identical to the M = 1 GEMV but 2.1–4.2× its time; the eager prefill path as verify is not bit-identical to graph decode (KL ≤ 5.9e-5) and is 3–4× slower at ≥ 4K. M7 needs a multi-row GEMV, an M-query split-attention kernel and a verify graph.
+- [x] Overnight go/no-go experiments (§4p): prompt-lookup M7 GO with new kernels (best n4/n3, K 7 = M 8); sub-4-bit weights NO-GO (closed); HumanEval 85.37 % byte-identical to the suite run; cold prefix restore 0.23–0.60 s; flash prefill 566 tok/s at 1.5K–2K.
+- [x] v1.1 (§4q): native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: tool`, streaming without leaked tags), Cline notes in the README.
 
 ### Remaining — Speed
 1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies; budgeted pool + ring done, §4n) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
@@ -1131,6 +1250,8 @@ step. Short-context win depends on (a).
 1. **Mixed-Precision Top ~0.5%–1% FP16 Outlier Split (SpQR / SqueezeLLM style)** — may matter less after Hadamard incoherence; measure first.
 2. **Multi-Level Low-Rank Residual (`W ≈ W_q + U @ V`) + Layer-Wise Distillation**.
 3. (Superseded: Stage 4 NF2/Lloyd-Max 4-level codebook — replaced by NF4 G128.)
+4. ~~Sub-4-bit weights (NF3 / Lloyd-Max / 2D–4D VQ / mixed 3–4-bit)~~ — **closed, NO-GO** (§4p Exp 2: KL 0.062–0.120
+   vs 0.035). Don't re-run that shootout.
 
 ### Remaining — Phase 3: Serving & Web UI
 - [x] Stage 4 served by `server_littlebit.py` (SSE streaming, multi-turn with prefix KV reuse + trimming, thinking

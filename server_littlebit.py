@@ -27,6 +27,13 @@ Endpoints
                                  max_completion_tokens, stop, seed, logprobs + top_logprobs, stream_options.include_usage;
                                  extensions top_k, repetition_penalty, max_thinking_tokens, enable_thinking /
                                  chat_template_kwargs.enable_thinking). Reasoning goes to message.reasoning_content.
+                                 Tool calling: tools + tool_choice (auto / none / required / {function}); messages
+                                 may carry assistant tool_calls and role "tool" results. The Qwen3 template renders
+                                 the schemas into the system turn; <tool_call> blocks in the answer become
+                                 message.tool_calls / streamed delta.tool_calls with finish_reason "tool_calls"
+                                 (partial tags are held back while streaming; malformed JSON stays content).
+                                 tool_choice none leaves the tools out of the prompt; required / {function} inject
+                                 the opening of the call (after </think> when thinking) instead of sampling it.
 
 Thinking budget: after max_thinking_tokens tokens inside <think>, the tokens of "</think>\n\n" are injected (not
 sampled, no RNG use) and committed like generated tokens, so the KV cache stays the exact cache of the visible text.
@@ -263,12 +270,18 @@ def sample(logits, seen, p, gen):
 
 # ----------------------------------------------------------------------------------------------- API models
 class Message(BaseModel):
-    role: str
-    content: str
+    role: str                                     # system / user / assistant / tool
+    content: str = ""
+    tool_calls: Optional[List[dict]] = None       # assistant: [{id, type, function: {name, arguments}}]
+    tool_call_id: Optional[str] = None            # tool result
+    name: Optional[str] = None
+    reasoning_content: Optional[str] = None       # assistant: the template keeps it after the last user query
 
 
 class ChatRequest(BaseModel):
     messages: List[Message]
+    tools: Optional[List[dict]] = None            # OpenAI function tools, rendered by the Qwen3 chat template
+    tool_force: Optional[str] = None              # "" = a tool call must follow (tool_choice required), or its name
     thinking: bool = False
     temperature: float = Field(0.7, ge=0.0, le=2.0)
     top_p: float = Field(0.8, gt=0.0, le=1.0)
@@ -352,18 +365,32 @@ class Engine:
         """Qwen3 chat template; drops the oldest exchanges until prompt + max_new_tokens fits the context window.
         Returns (ids, messages_dropped, max_new_tokens)."""
         tok, cap = self.backend.tokenizer, self.backend.capacity
-        msgs = [{"role": m.role, "content": m.content} for m in req.messages]
-        if not msgs or msgs[-1]["role"] != "user":
-            raise ValueError("the last message must be from the user")
-        if any(m["role"] not in ("system", "user", "assistant") for m in msgs):
-            raise ValueError("roles must be system / user / assistant")
+        msgs = []
+        for m in req.messages:
+            d = {"role": m.role, "content": m.content}
+            if m.tool_calls:
+                d["tool_calls"] = [{"id": c.get("id"), "type": "function",
+                                    "function": {"name": c.get("function", {}).get("name", ""),
+                                                 "arguments": c.get("function", {}).get("arguments", "{}")}}
+                                   for c in m.tool_calls]
+            if m.reasoning_content is not None:
+                d["reasoning_content"] = m.reasoning_content
+            if m.name is not None:
+                d["name"] = m.name
+            msgs.append(d)
+        if not msgs or msgs[-1]["role"] not in ("user", "tool"):
+            raise ValueError("the last message must be from the user (or a tool result)")
+        if any(m["role"] not in ("system", "user", "assistant", "tool") for m in msgs):
+            raise ValueError("roles must be system / user / assistant / tool")
         system = msgs[:1] if msgs[0]["role"] == "system" else []
         convo = msgs[len(system):]
         want = min(req.max_new_tokens, cap)
         dropped = 0
         while True:
-            text = tok.apply_chat_template(system + convo, tokenize=False, add_generation_prompt=True,
-                                           enable_thinking=req.thinking)
+            # tool schemas are rendered into the system turn, so they are part of the token ids (live / prefix KV
+            # reuse matches them like any other prompt text; a changed schema never reuses stale KV)
+            text = tok.apply_chat_template(system + convo, tools=req.tools or None, tokenize=False,
+                                           add_generation_prompt=True, enable_thinking=req.thinking)
             ids = tok.encode(text, add_special_tokens=False)
             if len(ids) + want <= cap or len(convo) <= 1:
                 break
@@ -452,6 +479,16 @@ class Engine:
 
         budget = req.max_thinking_tokens
         forced = []                                      # injected token ids (thinking budget), not sampled
+        # tool_choice required / a named function: the answer must open with a tool call. Its first tokens are
+        # injected like the thinking budget's (no sampling): right away without thinking, else after "</think>".
+        tool_force = []
+        if req.tool_force is not None:
+            # ends before the space: the model's own BPE merges ' {"' (as the template renders tool calls)
+            head = "<tool_call>\n" + (json.dumps({"name": req.tool_force}, ensure_ascii=False)[:-1] + ', "arguments":'
+                                      if req.tool_force else "")
+            tool_force = tok.encode(head, add_special_tokens=False)
+            if not req.thinking:
+                forced, tool_force = list(tool_force), []
         n = steps = think_n = 0
         finish = "length"
         spec0 = b.spec_stats() if hasattr(b, "spec_stats") else None
@@ -480,6 +517,9 @@ class Engine:
                 channel, stream = ("think" if tok_id == self.think_open else "answer"), TokenTextStream(tok)
                 if channel == "think" and budget == 0 and not forced:
                     forced = list(self.think_close_ids)
+                if channel == "answer" and tool_force:   # after "</think>" (+ the budget's pending "\n\n")
+                    forced = (forced or list(self.think_close_ids[1:])) + tool_force
+                    tool_force = []
             else:
                 out(stream.push(tok_id))
                 if channel == "think":
@@ -632,6 +672,104 @@ class OAIChatRequest(BaseModel):
     max_thinking_tokens: Optional[int] = Field(None, ge=0)
     enable_thinking: Optional[bool] = None
     chat_template_kwargs: Optional[dict] = None
+    tools: Optional[List[dict]] = None
+    tool_choice: Optional[Union[str, dict]] = None
+
+
+def oai_tools(o: OAIChatRequest):
+    """(tools rendered into the prompt or None, tool_force for ChatRequest, parse <tool_call> blocks?).
+    tool_choice: auto (default with tools) / none (tools left out of the prompt, nothing parsed) / required /
+    {"type": "function", "function": {"name": ...}} (the answer opens with a call to that function)."""
+    tools = o.tools or None
+    if tools is not None:
+        for t in tools:
+            f = t.get("function") if isinstance(t, dict) else None
+            if t.get("type", "function") != "function" or not isinstance(f, dict) or not f.get("name"):
+                raise ValueError("tools must be [{type: 'function', function: {name, description?, parameters?}}]")
+    choice = o.tool_choice if o.tool_choice is not None else ("auto" if tools else "none")
+    if isinstance(choice, dict):
+        name = (choice.get("function") or {}).get("name")
+        if choice.get("type", "function") != "function" or not name:
+            raise ValueError("tool_choice object must be {type: 'function', function: {name}}")
+        if not tools or name not in [t["function"]["name"] for t in tools]:
+            raise ValueError(f"tool_choice names function {name!r}, which is not in tools")
+        return tools, name, True
+    if choice not in ("auto", "none", "required"):
+        raise ValueError("tool_choice must be auto / none / required or a function object")
+    if choice == "none" or not tools:
+        if choice == "required":
+            raise ValueError("tool_choice required needs tools")
+        return None, None, False
+    return tools, ("" if choice == "required" else None), True
+
+
+class ToolCallParser:
+    """Splits the answer text into content and Qwen3 <tool_call>{"name": ..., "arguments": {...}}</tool_call> blocks.
+    push(text) / finish() return [("content", text) | ("tool_call", openai_call)]. Text that may still become a
+    tag (a tail that is a prefix of "<tool_call>") and whitespace that may precede one are held back, so no partial
+    tag ever reaches the content; a block whose JSON does not parse is returned as content, tags included."""
+    OPEN, CLOSE = "<tool_call>", "</tool_call>"
+
+    def __init__(self):
+        self.buf, self.inside, self.calls, self.content_seen = "", False, 0, False
+
+    def _call(self, body):
+        try:
+            d = json.loads(body.strip())
+            name, args = d["name"], d.get("arguments", {})
+            if not isinstance(name, str) or not name:
+                raise ValueError("name")
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            else:
+                json.loads(args)
+        except Exception:  # noqa: BLE001 - malformed: hand the raw block back as text
+            return "content", self.OPEN + body + self.CLOSE
+        self.calls += 1
+        return "tool_call", {"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+                             "function": {"name": name, "arguments": args}}
+
+    def _content(self, text, out):
+        if not self.content_seen:
+            text = text.lstrip()
+        if text:
+            self.content_seen = True
+            out.append(("content", text))
+
+    def push(self, text):
+        self.buf += text
+        out = []
+        while True:
+            if self.inside:
+                j = self.buf.find(self.CLOSE)
+                if j < 0:
+                    return out
+                out.append(self._call(self.buf[:j]))
+                if out[-1][0] == "content":
+                    self.content_seen = True
+                self.buf, self.inside = self.buf[j + len(self.CLOSE):], False
+                continue
+            i = self.buf.find(self.OPEN)
+            if i >= 0:
+                self._content(self.buf[:i].rstrip(), out)          # the separator before a call is not content
+                self.buf, self.inside = self.buf[i + len(self.OPEN):], True
+                continue
+            keep = max((k for k in range(1, len(self.OPEN)) if self.buf.endswith(self.OPEN[:k])), default=0)
+            body = self.buf[:len(self.buf) - keep]
+            ws = len(body) - len(body.rstrip())                      # may separate content from a coming call
+            self._content(body[:len(body) - ws], out)
+            self.buf = self.buf[len(body) - ws:]
+            return out
+
+    def finish(self):
+        out = []
+        if self.inside:                                              # cut off inside a block (length / stop)
+            kind, val = self._call(self.buf)
+            out.append((kind, val) if kind == "tool_call" else ("content", self.OPEN + self.buf))
+        elif not self.calls or self.buf.strip():
+            self._content(self.buf if self.content_seen else self.buf.strip(), out)
+        self.buf, self.inside = "", False
+        return out
 
 
 def oai_error(status, message, kind="invalid_request_error"):
@@ -657,11 +795,25 @@ def oai_to_chat(o: OAIChatRequest) -> ChatRequest:
         if isinstance(c, list):
             c = "".join(part.get("text", "") for part in c if part.get("type", "text") == "text")
         role = "system" if m.role == "developer" else m.role
-        msgs.append(Message(role=role, content=c or ""))
+        extra = m.model_extra or {}
+        calls = extra.get("tool_calls") if role == "assistant" else None
+        if calls:
+            fixed = []
+            for tc in calls:
+                f = dict(tc.get("function") or {})
+                if not isinstance(f.get("arguments", "{}"), str):
+                    f["arguments"] = json.dumps(f["arguments"], ensure_ascii=False)
+                fixed.append({"id": tc.get("id"), "type": "function", "function": f})
+            calls = fixed
+        rc = extra.get("reasoning_content")
+        msgs.append(Message(role=role, content=c or "", tool_calls=calls or None,
+                            tool_call_id=extra.get("tool_call_id"), name=extra.get("name"),
+                            reasoning_content=rc if isinstance(rc, str) else None))
     stop = [o.stop] if isinstance(o.stop, str) else (o.stop or None)
     if stop and len(stop) > 4:
         raise ValueError("at most 4 stop sequences")
-    return ChatRequest(messages=msgs, thinking=think,
+    tools, force, _ = oai_tools(o)
+    return ChatRequest(messages=msgs, tools=tools, tool_force=force, thinking=think,
                        temperature=t if o.temperature is None else o.temperature,
                        top_p=p if o.top_p is None else o.top_p, top_k=k if o.top_k is None else o.top_k,
                        repetition_penalty=rep if o.repetition_penalty is None else o.repetition_penalty,
@@ -698,12 +850,17 @@ async def oai_models():
 async def oai_chat(o: OAIChatRequest):
     try:
         req = oai_to_chat(o)
+        parse_tools = oai_tools(o)[2]
         queue, cancel = start_generation(req)
     except ValueError as e:
         return oai_error(400, str(e))
     except HTTPException as e:
         return oai_error(e.status_code, e.detail, "server_busy" if e.status_code == 409 else "server_error")
     cid, created, model = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time()), o.model or oai_model_id()
+
+    def finish_reason(done, n_calls):
+        f = FINISH.get(done["finish_reason"], "stop")
+        return "tool_calls" if n_calls and done["finish_reason"] == "stop" else f
 
     if not o.stream:
         answer, reasoning, lps, done, err = [], [], [], None, None
@@ -726,11 +883,20 @@ async def oai_chat(o: OAIChatRequest):
         if err is not None:
             return oai_error(err.get("status", 500), err["message"])
         msg = {"role": "assistant", "content": "".join(answer).lstrip("\n")}
+        calls = []
+        if parse_tools:
+            p = ToolCallParser()
+            parts = p.push(msg["content"]) + p.finish()
+            calls = [v for k, v in parts if k == "tool_call"]
+            text = "".join(v for k, v in parts if k == "content")
+            msg["content"] = text if (text or not calls) else None
+            if calls:
+                msg["tool_calls"] = calls
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning).strip("\n")
         return {"id": cid, "object": "chat.completion", "created": created, "model": model,
                 "choices": [{"index": 0, "message": msg, "logprobs": {"content": lps} if o.logprobs else None,
-                             "finish_reason": FINISH.get(done["finish_reason"], "stop")}],
+                             "finish_reason": finish_reason(done, len(calls))}],
                 "usage": oai_usage(done)}
 
     def chunk(delta, finish=None, logprobs=None, **extra):
@@ -740,6 +906,17 @@ async def oai_chat(o: OAIChatRequest):
 
     async def events():
         pending, started = [], False                 # answer logprobs not yet attached; leading newlines stripped
+        parser, n_calls = (ToolCallParser() if parse_tools else None), 0
+
+        def parsed(parts):
+            nonlocal pending, n_calls
+            for k, v in parts:
+                if k == "content":
+                    yield chunk({"content": v}, logprobs={"content": pending} if o.logprobs else None)
+                    pending = []
+                else:
+                    yield chunk({"tool_calls": [{"index": n_calls, **v}]})
+                    n_calls += 1
         try:
             yield chunk({"role": "assistant", "content": ""})
             while True:
@@ -751,6 +928,9 @@ async def oai_chat(o: OAIChatRequest):
                     pending.append(oai_logprob(ev))
                 elif kind == "delta" and ev["channel"] == "think":
                     yield chunk({"reasoning_content": ev["text"]})
+                elif kind == "delta" and parser is not None:
+                    for c in parsed(parser.push(ev["text"])):
+                        yield c
                 elif kind == "delta":
                     text = ev["text"] if started else ev["text"].lstrip("\n")
                     if text:
@@ -758,7 +938,10 @@ async def oai_chat(o: OAIChatRequest):
                         yield chunk({"content": text}, logprobs={"content": pending} if o.logprobs else None)
                         pending = []
                 elif kind == "done":
-                    yield chunk({}, FINISH.get(ev["finish_reason"], "stop"),
+                    if parser is not None:
+                        for c in parsed(parser.finish()):
+                            yield c
+                    yield chunk({}, finish_reason(ev, n_calls),
                                 logprobs={"content": pending} if (o.logprobs and pending) else None)
                     if (o.stream_options or {}).get("include_usage"):
                         yield "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": created,

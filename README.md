@@ -56,7 +56,7 @@ Configuration: pinned 16,384-token Q8 cache, `--vram-budget-mib 3835`, 3-slot ri
 | Prompt tokens | GPU-resident KV layers³ | Greedy decode tok/s | T = 0.6 decode tok/s⁴ | Prefill tok/s, fp32 → flash⁵ | Peak dedicated VRAM | WDDM spill |
 |---|---|---|---|---|---|---|
 | 512 | 36 / 36 | **34.47** | 32.81 | 443 (≤ 1,024 keys: same path) | 3,823 MiB | 0 |
-| 2,048 | 22 / 36 | **31.83** | 25.00 | 488 (fp32; flash not measured separately) | 3,823 MiB | 0 |
+| 2,048 | 22 / 36 | **31.83** | 25.00 | 479 → **566**⁶ | 3,823 MiB | 0 |
 | 4,096 | 11 / 36 | **26.56** | 23.07 | 374 → **551** | 3,829 MiB | 0 |
 | 8,192 | 4 / 36 | **17.77** | 16.31 | 254 → **512** | 3,833 MiB | 0 |
 | 15,360 | 1 / 36 | **8.94** | 7.67 | 157 → **418** | 3,831 MiB | 0 |
@@ -67,14 +67,25 @@ Configuration: pinned 16,384-token Q8 cache, `--vram-budget-mib 3835`, 3-slot ri
 | `--kv-offload none` (all-GPU cache, max 2,560 tokens) | 35.25 tok/s @ 512, 33.18 @ 2,048; 3,865 MiB |
 | Server chat, streamed (incl. sampling and detokenization) | 29–30 tok/s |
 
-### Prefix-cache restore (8,192-token prompt)
-| Item | Value |
-|---|---|
-| Restore from disk | **0.19 s**, 0 of 613,416,960 bytes differ |
-| Fresh prefill (measured before flash prefill) | 30.3 s |
-| Restore from the RAM tier (6,000 tokens) | 0.045 s |
+### Prefix-cache restore
+| Prompt | Fresh prefill (flash) | Warm restore (OS file cache) | **Cold restore** (unbuffered NVMe read) |
+|---|---|---|---|
+| 8,192 tokens (585 MiB of Q8 records) | 16.3 s | 0.14 s | **0.23–0.30 s** (≈ 2.5 GB/s, 70× faster than prefill) |
+| 15,360 tokens (1,097 MiB) | 35.9 s | 0.27–0.30 s | **0.46–0.60 s** (≈ 2.4 GB/s, 78× faster than prefill) |
 
-The disk read was probably served from the OS file cache. A cold 585 MiB NVMe read is estimated at 0.2–0.4 s.
+- Cold reads use `FILE_FLAG_NO_BUFFERING`, so the OS file cache cannot serve them. 3 runs each.
+- Every restore was byte-identical to the fresh KV, and the logits and 8 greedy steps after it matched exactly.
+- A RAM-tier hit (6,000 tokens) takes 0.045 s.
+
+### Verified overnight (2026-12-10, v1.0 engine)
+| Check | Result |
+|---|---|
+| HumanEval (instruct, n = 164) on the current engine | **85.37 %** (140 / 164); all 164 completions **byte-identical** to the 2026-12-08 suite run |
+| Paired 32-problem slice (0, 5, …, 155) vs layer-streamed FP16 Qwen3-8B | v1.0 **29 / 32**, FP16 25 / 32; 24 both pass, 5 v1.0-only, 1 FP16-only; McNemar p = 0.22 (not significant) |
+| Flash vs fp32 prefill at 1,024 / 1,536 / 2,048 tokens | 536 / **566** / **566** vs 514 / 509 / 479 tok/s; 1,024 bit-identical, beyond that KL ≤ 6.9e-5, top-1 ≥ 99.5 % |
+| 5 facts in a ~14.2K-token document | all 5 recalled in 4 / 5 trials, order correct 4 / 5; a 3-hop chain over them 0 / 5 (thinking off) |
+
+The FP16 slice is the reference model's own greedy output (Stage 4 draft + FP16 verify, so exact FP16 greedy). With 6 disagreements out of 32, the gap is within noise and does not show Stage 4 beating FP16. Peak VRAM ≤ 3,857 MiB and 0 spill on every engine run.
 
 ### Host memory (idle server)
 | Item | 16K context | 32K context |
@@ -92,6 +103,7 @@ About 3.5 GiB of the private commit is WDDM's commit charge for GPU allocations.
 - ³ Resident layers keep their whole KV in the GPU pool. The rest stream over PCIe every token.
 - ⁴ T 0.6 / top-p 0.95 / top-k 20 / repetition 1.05, seeded. It is slower than greedy because the overlap's guess hits less often (67–91 % vs 92–97 %), and every miss replays a full GPU step.
 - ⁵ Prefill rows were measured in different sessions from the decode rows.
+- ⁶ Prefill at 2,048 tokens comes from the overnight flash-vs-fp32 check (median of 3 prefills each); the earlier fp32-only measurement was 488 tok/s.
 
 ---
 
@@ -166,6 +178,12 @@ About 3.5 GiB of the private commit is WDDM's commit charge for GPU allocations.
 - **Sub-8-bit KV cache: rejected.** 4-bit rotated KV (Lloyd-Max, NF4, TurboQuant-style transforms) measured KL 1.2e-2–2e-2 vs Q8 at ~96 % top-1. After the Hadamard rotation K and V already sit at the 16-level SQNR bound (20–21 dB), so no 4-bit recipe can reach the 3e-3 gate. K6/V5 passed a small screen but would add only ~750 tokens over the old all-GPU Q8 limit. Q8 stays.
 - **Long-context decode is PCIe-bound, not attention-bound.** At 15K every token streams ~1.15 GB of KV at ~11.2 GB/s (one copy engine), ≈ 103 ms. The 21 ms attention kernel is hidden underneath. Further speedups need fewer bytes per token (residency, multi-token verification), not a faster kernel.
 - **Attention "v2" rewrite: dropped.** Persistent blocks, q rotated once, char4 V loads. It was bit-identical to v1 (2,448 outputs) but slower from 2K up (36 layers at 4K: 5.61 → 6.20 ms; with a 96-register cap, 7.2 ms). It was only faster at ≤ 512 tokens. Resizing the graph's grid to the live length got that win with the old kernel.
+- **Sub-4-bit weights: rejected.** All 36 layers re-quantized at once and scored against layer-streamed FP16 (KL on 32 × 512 held-out tokens; Stage 4 = 0.0350, top-1 94.75 %):
+  - 3-bit scalar (NF3 or a fitted Lloyd-Max LUT, 3.125 bpw) → KL 0.120, top-1 89.7 %;
+  - 3-bit vector codebooks (2D / 4D k-means, 3.125 bpw) → KL 0.099 / 0.097;
+  - mixed 3/4-bit by layer sensitivity at 3.74 / 3.50 bpw → KL 0.062 / 0.081.
+
+  Every option saves 320–828 MiB but at least doubles KL. 8-bit double-quantized scales pass (KL 0.0355) but save only 51 MiB.
 - **Deeper ring: not worth it.** Ring 2 / 3 / 4 measured within ~1 %; the gain comes from residency.
 - **Full-model GPTAQ ("Stage 5"): failed.** A 4-layer subset showed −96 % KL. On all 36 layers, KL rose 0.035 → 0.044 and MBPP fell 11 → 9 / 20, because the correction fits calibration noise as drift compounds with depth. The checkpoint was deleted; recipes are now validated with a full-model fake-quant pass first.
 - **PyTorch memory-efficient SDPA for decode: rejected.** It rounds P to FP16, giving 2–16× the attention error of the FP32 decode kernel.
@@ -217,6 +235,25 @@ Key flags:
 
 They also accept these extensions: `top_k`, `repetition_penalty`, `enable_thinking`, `max_thinking_tokens`. Reasoning is returned in `reasoning_content`. There is no authentication, so any API key string works. Only `n = 1` is supported.
 
+**Native tool calling** (`tools` + `tool_choice`, streaming and non-streaming):
+- The Qwen3 chat template renders the tool schemas into the system turn, and the model answers with `<tool_call>{"name": …, "arguments": {…}}</tool_call>` blocks. The server returns them as OpenAI `tool_calls` (`id: "call_…"`, `type: "function"`, JSON-string `arguments`) with `finish_reason: "tool_calls"`. Several calls per turn are supported.
+- When streaming, each call arrives whole in one `delta.tool_calls` chunk. Text that could still become a tag is held back, so partial tags never appear in `delta.content`. A block whose JSON does not parse is returned as plain content instead of failing the request.
+- `tool_choice`:
+  - `auto` is the default when `tools` is given.
+  - `none` leaves the tools out of the prompt.
+  - `required` and `{"type": "function", "function": {"name": …}}` inject the opening of the call instead of sampling it. With thinking on, the injection happens right after `</think>`, so `max_thinking_tokens` still applies.
+- Agent loops send back the assistant message with its `tool_calls` and one `role: "tool"` message per result.
+  - The schemas are part of the prompt's token ids, so turn 2 reuses the KV cache of turn 1's whole prompt (system + tools + user).
+  - A changed schema re-prefills from the first token that differs.
+
+### Using with Cline
+- **Provider:** OpenAI Compatible, base URL `http://127.0.0.1:8000/v1`, any API key, model id `littlebit-stage4`.
+- **Context window:** set it to **16,384** to match the server's default `--max-ctx`. The server drops the oldest messages when a request does not fit.
+- **Use Compact Prompt:** turn it on if your Cline version offers it. Cline's full system prompt is long, and the compact one leaves more of the 16K context for the task.
+- **Auto-compact:** keep it on, so Cline summarizes the conversation before it outgrows the context.
+- **Timeout:** raise Cline's request timeout to a few minutes. A first request with a long system prompt prefills at ~420–560 tok/s (a 12K-token prompt takes ~25 s), and long generations run at 9–35 tok/s depending on context length.
+- **Later turns are fast:** the server reuses the KV of the shared prefix, from the live cache or the persistent prefix cache (cold restore 0.23–0.60 s at 8K–15K).
+
 ```bash
 # bash / Git Bash (in PowerShell, put the JSON in req.json and use: curl.exe -N ... -d "@req.json")
 curl -N http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
@@ -238,7 +275,7 @@ Clients such as Continue, Open WebUI or aider can point at `http://127.0.0.1:800
 .\run_with_msvc.bat test_cpu_lm_head.py                   # CPU head: ISA kernels vs fp64, exact re-score, certification
 # with the server running:
 .venv\Scripts\python.exe test_server_api.py               # /api/chat streaming, multi-turn reuse, cancel, seq_len
-.venv\Scripts\python.exe test_openai_api.py               # /v1 endpoints, stop, seed, logprobs, thinking budget, VRAM
+.venv\Scripts\python.exe test_openai_api.py               # /v1 endpoints, stop, seed, logprobs, thinking budget, tool calls, VRAM
 node test_web_ui.mjs                                      # headless Chrome/Edge UI test
 ```
 Each script prints `ALL PASS`. One `test_web_ui.mjs` check ("text streams in while the cursor is shown") is racy and occasionally fails when a 10-token answer completes before the poll. Re-run it if that is the only failure.
