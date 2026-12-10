@@ -1029,6 +1029,60 @@ Within ~1 %: the win is residency. Ring 3 is best at 4K and leaves the copy stre
 - 8K–16K decode is still PCIe-bound: 4 / 1 resident layers at 8K / 16K. More VRAM headroom (or fewer bytes per
   token: multi-token verification, §4h Next / Milestone 7) is the remaining lever.
 
+## 4o. Milestone 7 prep — multi-token verify feasibility (#6 prompt-lookup speculation; read-only, 2026-12-10)
+A microbenchmark on `bba5e7a` (scratch script, no engine edits): the existing kernels and the eager
+`_prefill_static(start=ctx)` path used as an M-token verify on the pinned 16K decoder.
+
+1. **Linears are row-exact.** For every layer-0 and layer-35 linear (qkv, o, gate_up SwiGLU, down), 3 inputs each:
+   - `nf4_hadamard_linear` at M = 2..8 (`launch_t<4,*>` for M ≤ 4, `launch_t<8,*>` for M 5..8) vs the M = 1 GEMV on
+     each row gives **0 differing elements of 5.6 M, max |d| 0**.
+   - Both kernels accumulate `fma(scale, dot32(tile), acc)` per 1,024-column tile, then reduce across the warp.
+   - A batched verify can therefore reproduce decode's linears bit for bit.
+2. **The tiled kernels are slow** (36-layer linears, CUDA events):
+
+   | M | ms | ms/token |
+   |---|---|---|
+   | 1 (GEMV) | 20.7 | 20.7 |
+   | 2 | 44.0 | 22.0 |
+   | 4 | 46.6 | 11.7 |
+   | 6 | 83.4 | 13.9 |
+   | 8 | 87.7 | 11.0 |
+
+   - `launch_t<T>` pads M up to T = 4 / 8 and is compute- / latency-bound, not weight-bandwidth-bound.
+   - A verify of 4 (8) tokens must accept ≥ 2.3 (4.2) tokens just to tie on linears.
+   - M7 needs a multi-row GEMV: the GEMV's weight stream with M accumulators in the same per-row order, so it stays
+     row-exact, at ≈ 1× the M = 1 weight-read time.
+3. **Full 36-layer verify via the eager prefill path** (per call):
+   - "graph M=1" = one decode graph replay without the head.
+   - "GPU" = profiler kernel + memcpy time.
+   - "wall" includes Python launch overhead.
+
+   | ctx | graph M=1 | M=1 wall / GPU | M=2 | M=4 | M=8 wall / GPU (ms/token) |
+   |---|---|---|---|---|---|
+   | 512 | 28.1 | 99.8 / 31.8 + 3.7 | 115 / 54.7 | 110 / 55.7 | 115 / 99.2 (14.3 / 12.4) |
+   | 4,096 | 39.8 | 438 / 142 + 28 | 429 / 166 | 436 / 167 | 424 / 206 (53.0 / 25.7) |
+   | 15,360 | 106.0 | 505 / 436 + 104 | 532 / 461 | 534 / 463 | 560 / 503 (70.0 / 62.9) |
+
+   - The prefill attention dequantizes the cache per call, 3–4× the decode kernel's cost from 4K up, so long-context
+     verify needs an M-query version of the Q8 split decode-attention kernel (K/V read once for M queries).
+   - It also needs a graph capture: eager wall time is 2–3× GPU time at ≤ 4K.
+4. **Path exactness** (the reason a verify must reuse decode's kernels):
+   - Verify rows vs the graph decode steps: hidden **0/63 bit-identical** (max |d| 0.03–0.63, from attention / RoPE /
+     norm on the prefill path, already at M = 1);
+   - logits KL ≤ 5.9e-5, top-1 63/63.
+   - Bit-exact speculation needs a verify graph that runs the decode attention kernel per query row.
+5. Max dedicated during the run 3,927 MiB (eager 15K verify + profiler / CUPTI buffers; torch reserved peak 3,780).
+   Spill was not measured: this is a microbenchmark path, not the serving engine.
+
+### Verdict / M7 plan
+Feasible, but not with the existing kernels:
+- (a) a row-exact multi-row NF4 GEMV (M ≤ 8);
+- (b) an M-query Q8 split-attention kernel that reproduces the M = 1 kernel per row;
+- (c) a captured verify graph per M bucket on the pinned pool, whose PCIe copies are shared by all M tokens.
+
+Expected long-context win: 8K–16K decode is PCIe-bound (~106 ms/step at 15K), so a verify of M tokens costs ≈ one
+step. Short-context win depends on (a).
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -1064,6 +1118,7 @@ Within ~1 %: the win is residency. Ring 3 is best at 4K and leaves the copy stre
 - [x] Milestone 4 (§4l): fused fp16 memory-efficient prefill attention for > 1,024 keys (`--prefill-attn flash`, default; `fp32` = A/B). Prefill **157 → 418 tok/s at 15K** (254 → 512 at 8K, 374 → 551 at 4K), KL vs fp32 7.6e-5 (below the split3 noise control), top-1 100 %, NIAH 5/5, ≤ 3,767 MiB, 0 spill; ≤ 1,024-token prompts bit-identical.
 - [x] Milestone 5 (§4m): read-only memory-mapped checkpoint (safetensors' copy-on-write maps were charged in full). Private commit **−2.3 GiB** (idle server 11.2 → 8.8 GiB at 16K, 12.4 → 10.0 at 32K), load peak 11.4 → 6.8 GiB, 32K pinned init without pagefile writes; weights / tokens / logits bit-identical, decode speed unchanged. RSS unchanged (head working-set trim rejected: −3 % decode).
 - [x] Milestone 6 (§4n): GPU KV pool sized from `--vram-budget-mib 3835` (129 MiB at 16K, was 65): resident layers 36 / 28 / 12 / 4 at 512 / 2K / 4K / 8K, `--kv-ring 3` copy ring (2 layers ahead), decode attention grid resized to the live length in the graph. Bit-exact vs M5; greedy 4K **25.4 → 26.6**, 8K **16.8 → 17.8** tok/s (T 0.6 +4–5 %), ≤ 3,833 MiB, 0 spill. Persistent-block / char4 attention v2: bit-exact but slower from 2K, rejected.
+- [x] Milestone 7 prep (§4o, read-only): tiled NF4 kernels at M = 2..8 are row-bit-identical to the M = 1 GEMV but 2.1–4.2× its time; the eager prefill path as verify is not bit-identical to graph decode (KL ≤ 5.9e-5) and is 3–4× slower at ≥ 4K. M7 needs a multi-row GEMV, an M-query split-attention kernel and a verify graph.
 
 ### Remaining — Speed
 1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies; budgeted pool + ring done, §4n) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
