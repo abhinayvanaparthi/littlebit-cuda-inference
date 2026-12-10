@@ -50,6 +50,7 @@ the tokens up to it), so a new turn only prefills the new tokens. All GPU work r
 Run:  .\\run_with_msvc.bat server_littlebit.py [--backend stage4|littlebit] [--port 8000] [--max-ctx 16384]
                                           [--kv-offload pinned|none] [--overlap-rows 16384 | --no-overlap]
                                           [--prefix-cache-gb 4 | --no-prefix-cache] [--prefill-attn flash|fp32]
+                                          [--vram-budget-mib 3835] [--kv-ring 3] [--attn-grid live|full]
 """
 from __future__ import annotations
 
@@ -95,8 +96,8 @@ class Stage4Backend:
     reuse = True                                   # NF4Decoder.prefill(start=...) continues a cached prefix
 
     def __init__(self, checkpoint_dir, max_cache_len=None, kv_offload=None, overlap_rows=None, prefix_opts=None,
-                 prefill_attn=None):
-        self.prefill_attn = prefill_attn
+                 prefill_attn=None, pool_opts=None):
+        self.prefill_attn, self.pool_opts = prefill_attn, pool_opts or {}
         self.ckpt, self.req_len, self.kv_offload, self.overlap_rows = checkpoint_dir, max_cache_len, kv_offload, overlap_rows
         self.prefix_opts, self.prefix = prefix_opts, None
 
@@ -109,7 +110,7 @@ class Stage4Backend:
         self.model, self.tokenizer = load_nf4_model(self.ckpt)
         self.decoder = build_decoder(self.model, self.req_len, cuda_graph=True, kv_dtype="q8",
                                      kv_offload=self.kv_offload, overlap_rows=self.overlap_rows,
-                                     prefill_attn=self.prefill_attn)
+                                     prefill_attn=self.prefill_attn, **self.pool_opts)
         self.capacity = self.decoder.capacity
         self.decoder.prefill(torch.arange(1000, 1040).view(1, -1))       # warm-up: tensor-core prefill path
         where = (f"pinned RAM {self.decoder.host_bytes / MIB:,.0f} MiB" if self.decoder.offload else "on the GPU")
@@ -210,7 +211,9 @@ def make_backend(name, args):
                       "min_tokens": args.prefix_min_tokens}
         return Stage4Backend(args.checkpoint_dir, args.max_cache_len, args.kv_offload,
                              0 if getattr(args, "no_overlap", False) else getattr(args, "overlap_rows", None), prefix,
-                             getattr(args, "prefill_attn", None))
+                             getattr(args, "prefill_attn", None),
+                             {"vram_budget_mib": getattr(args, "vram_budget_mib", None),
+                              "kv_ring": getattr(args, "kv_ring", None), "attn_grid": getattr(args, "attn_grid", None)})
     from littlebit_legacy import LittleBitBackend
     return LittleBitBackend()
 
@@ -821,6 +824,12 @@ def main():
     ap.add_argument("--no-overlap", action="store_true", help="no head / GPU overlap (A/B)")
     ap.add_argument("--prefill-attn", choices=["flash", "fp32"], default="flash",
                     help="Q8 prefill attention beyond 1,024 keys: fused fp16 memory-efficient SDPA (default) or fp32")
+    ap.add_argument("--vram-budget-mib", type=int, default=None,
+                    help="--kv-offload pinned: target peak dedicated VRAM filled by the GPU KV pool (default 3835)")
+    ap.add_argument("--kv-ring", type=int, default=None,
+                    help="--kv-offload pinned: rotating GPU KV slots of the decode graph (default 3)")
+    ap.add_argument("--attn-grid", choices=["live", "full"], default=None,
+                    help="Q8 decode attention grid: live length (default) or full --max-ctx (A/B)")
     ap.add_argument("--prefix-cache-dir", default=os.path.join(_DIR, "kv_cache"),
                     help="persistent prefix KV cache folder (gitignored kv_cache/)")
     ap.add_argument("--prefix-cache-gb", type=float, default=4.0, help="disk cap of the prefix KV cache (LRU)")

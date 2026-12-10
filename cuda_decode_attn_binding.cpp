@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 extern "C" int decode_attn_num_splits(int max_len);
+extern "C" const void* decode_attn_q8_split_fn();
 extern "C" void launch_decode_attention(
     const __half* q, const void* K, const void* V, const int64_t* pos, float* part_m, float* part_l,
     float* part_acc, __half* out, int n_heads, int n_kv, int max_len, float scale, cudaStream_t stream);
@@ -150,6 +151,7 @@ static void kv_store_impl(torch::Tensor k_new, torch::Tensor v_new, uint8_t* cac
 }
 
 int num_splits(int64_t max_len) { return decode_attn_num_splits((int)max_len); }
+int64_t q8_split_fn() { return (int64_t)(uintptr_t)decode_attn_q8_split_fn(); }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("decode_attention", &decode_attention, "fp32 GQA decode attention over a static fp16 KV cache",
@@ -167,5 +169,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("kv_store_q8_ptr", &kv_store_q8_ptr, "kv_store_q8, cache address read from ptr",
           py::arg("k_new"), py::arg("v_new"), py::arg("ptr"), py::arg("pos"), py::arg("k_center") = py::none(),
           py::arg("rot_k") = false, py::arg("mirror_ptr") = 0);
+    m.def("q8_split_fn", &q8_split_fn, "host stub address of the q8 (n_rep 4) split kernel (graph kernel-node lookup)");
     m.def("num_splits", &num_splits, "number of 64-key pieces for a cache of max_len slots");
 }

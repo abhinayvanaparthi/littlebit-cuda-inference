@@ -946,6 +946,89 @@ frequent rows did not fix it. Mapping alone costs nothing: no trim = base timing
   cached in a derived file (so the FP16 rows are never all read at load), or an OS prefetch of the re-score rows
   (`PrefetchVirtualMemory`) right after the scout. Both need the speed gate.
 
+## 4n. Milestone 6 — VRAM-budgeted resident KV pool + 3-slot ring + live attention grid (2026-12-10)
+
+### Design (`run_qwen3_nf4.py` `NF4Decoder`, `cuda_kv_offload.cpp`, `cuda_decode_attn.cu`)
+1. **Pool from a VRAM budget** (`--vram-budget-mib`, default 3,835 = ~95 MiB below the ~3,930 MiB spill point).
+   - Formula: pool = budget − (`torch.cuda.memory_allocated()` at decoder build + `POOL_OVERHEAD_MIB` 270).
+   - The overhead is calibrated on the old 2-slot pool: 3,767 MiB peak − 3,436 allocated − 65 = 266.
+   - The pool is at least `ring` × max_ctx records and at most 36 × max_ctx. At 16K: **129 MiB** (was 65).
+   - Prefill and eager decode still use its first 2 max_ctx slots.
+2. **Ring of `--kv-ring` slots** (default 3) for the rotating layers.
+   - Rotating layer L uses slot `R + (L − R) mod ring`.
+   - Its in-graph copy waits on `ev_free[L − ring]` and is issued `ring − 1` layers ahead, so the copy stream can
+     run 2 layers ahead (was 1).
+   - The ring is fixed at build time, and the build checks that `ring` full-context slots fit: the graph's wait
+     structure is captured once, so a plan may not use a shallower ring.
+   - Plans: R = regions − ring, or all 36 layers resident when the pool holds them.
+   - Resident layers at 512 / 2K / 4K / 8K / 16K fills: **36 / 28 / 12 / 4 / 0**, was 34 / 14 / 6 / 2 / 0 (at the
+     bench's n + 64 fills: 36 / 22 / 11 / 4 / 1, was 30 / 10 / 5 / 1 / 0).
+3. **Live attention grid** (`--attn-grid live`, `full` = A/B).
+   - The graph keeps its template (`keep_graph=True`, also for `--kv-offload none`) and finds the 36 nodes of the
+     q8 split kernel by its host stub (`decode_attn_q8_split_fn`, `graph_kernel_nodes`; nodes cuBLAS launches
+     through the driver API are skipped).
+   - Before a replay, `_set_attn_grid` sets their `gridDim.x` to the plan capacity / 64 (512-token steps, so it
+     changes at most once per 512 tokens; `cudaGraphExecKernelNodeSetParams`).
+   - The kernel indexes its partials by the `num_splits` argument, never `gridDim.x`. Same kernel, same arguments:
+     bit-identical.
+   - 36-layer attention at 512 tokens: 1.50 → 1.19 ms with a 16K cache, 1.81 → 1.19 ms with 32K. No change from
+     4K up (the grid is ≈ the cache there).
+
+### Rejected: attention "v2" (persistent blocks, q rotated once per block, char4 V loads)
+- Implemented as a separate kernel running the unchanged v1 piece body inside a loop over pieces `s = x, x + G, …`.
+- Bit-identical to v1: 2,448 outputs compared, 0 differences (cache 16K and 32K, lengths 1–32,768 incl. piece
+  boundaries, G 1–4,096, both P.V variants, direct and pointer-table entries).
+- Speed:
+  - **Slower from 2K up**: 36 layers at 4K 5.61 → 6.20 ms (G 80), at 16K 21.0 → 22.6 ms.
+  - Faster only at ≤ 512 tokens (1.09 → 0.87 ms).
+  - It used 128 registers vs v1's 96. Capping it at 96 (`__launch_bounds__(128, 5)`, no spills) made it slower
+    still (4K 7.2 ms): nvcc schedules the piece body worse inside a runtime loop.
+  - The char4 P.V variant (one warp per head, 4 dims per lane) was slower in every case.
+- Removed. The live grid above gets the short-context saving with the v1 kernel.
+
+### Ring depth (4K / 8K / 2K greedy, same session)
+| ring | 2K | 4K | 8K |
+|---|---|---|---|
+| 2 (one more resident layer) | 31.76 | 26.40 | 17.88 |
+| **3 (default)** | 31.61, 31.36 | 26.73, 26.89 | 17.82, 17.75 |
+| 4 (`--vram-budget-mib 3837`) | 31.56 | 26.78 | 17.57 |
+
+Within ~1 %: the win is residency. Ring 3 is best at 4K and leaves the copy stream slack against jitter.
+
+### Gates
+1. **Bit-exact vs Milestone 5 (`c68dd06`)**:
+   - greedy 3 × 300 chat: tokens identical, max |Δlogit| 0.0;
+   - seeded server sampler t0.6 and t0.7 × 3 prompts × 200 steps (146 overlap misses replayed): tokens identical,
+     logits 0.0;
+   - 4K / 8K / 15,360-token wikitext prefill + 64 greedy steps: tokens, logits and hidden states identical (0.0);
+   - `bench_kv_offload.py --phase parity --prefill-attn fp32` unchanged (pinned vs none Δ 0 across the re-plan);
+   - `test_kv_q8.py` ALL PASS; `bench_overlap.py` ALL PASS (ids + logits identical to `--no-overlap`).
+2. **Speed / VRAM** (`bench_kv_offload.py --phase speed --offloads pinned`, overlap on; M5 then M6 back to back;
+   resident layers at the bench fill):
+
+   | tokens | resident M5 → M6 | greedy M5 → M6 (tok/s) | T 0.6 M5 → M6 (tok/s) | max dedicated M5 → M6 | spill |
+   |---|---|---|---|---|---|
+   | 512 | 30 → 36 | 34.22 → **34.47** | 32.23 → **32.81** | 3,759 → 3,823 MiB | 0 |
+   | 2,048 | 10 → 22 | 31.14 → **31.83** | 24.64 → **25.00** | 3,759 → 3,823 | 0 |
+   | 4,096 | 5 → 11 | 25.36 → **26.56** (+4.7 %) | 22.10 → **23.07** (+4.4 %) | 3,763 → 3,829 | 0 |
+   | 8,192 | 1 → 4 | 16.80 → **17.77** (+5.8 %) | 15.51 → **16.31** (+5.2 %) | 3,763 → 3,833 | 0 |
+   | 15,360 | 0 → 1 | 8.67 → **8.94** | 7.46 → **7.67** | 3,757 → 3,831 | 0 |
+
+   - Peak 3,833 MiB, within the 3,835 budget.
+   - `--kv-offload none` (2,560 slots), 4 interleaved runs: 512 35.15 → 35.25, 2K 33.15 → 33.18 (the grid at 2,560
+     is already small), VRAM unchanged at 3,865 MiB.
+   - Absolute numbers vary between sessions (this session's 4K M5 is 25.4; §4j measured 22.1), so only same-session
+     pairs are compared.
+3. NIAH 5/5 at 14,900 tokens. `test_cpu_lm_head.py`, `test_server_api.py`, `node test_web_ui.mjs` and
+   `test_openai_api.py`: ALL PASS.
+   - `test_openai_api.py`'s "device VRAM < 3,820 MiB" check (written for the 65 MiB pool) failed at 3,821 MiB
+     after the other suites had grown the allocator cache. It is now < 3,850 MiB (this milestone's gate); a fresh
+     server shows 3,751 MiB.
+
+### Next
+- 8K–16K decode is still PCIe-bound: 4 / 1 resident layers at 8K / 16K. More VRAM headroom (or fewer bytes per
+  token: multi-token verification, §4h Next / Milestone 7) is the remaining lever.
+
 ---
 
 ## 5. Roadmap: Completed vs. Remaining Upgrades
@@ -980,9 +1063,10 @@ frequent rows did not fix it. Mapping alone costs nothing: no trim = base timing
 - [x] Milestone 3 (§4k): persistent prefix KV cache (RAM + disk, LRU, byte-exact; 8K-token restore 0.19 s vs 30 s prefill), OpenAI-compatible `/v1/models` + `/v1/chat/completions` (stream / non-stream, stop, seed, logprobs), thinking budget `max_thinking_tokens` (API + UI).
 - [x] Milestone 4 (§4l): fused fp16 memory-efficient prefill attention for > 1,024 keys (`--prefill-attn flash`, default; `fp32` = A/B). Prefill **157 → 418 tok/s at 15K** (254 → 512 at 8K, 374 → 551 at 4K), KL vs fp32 7.6e-5 (below the split3 noise control), top-1 100 %, NIAH 5/5, ≤ 3,767 MiB, 0 spill; ≤ 1,024-token prompts bit-identical.
 - [x] Milestone 5 (§4m): read-only memory-mapped checkpoint (safetensors' copy-on-write maps were charged in full). Private commit **−2.3 GiB** (idle server 11.2 → 8.8 GiB at 16K, 12.4 → 10.0 at 32K), load peak 11.4 → 6.8 GiB, 32K pinned init without pagefile writes; weights / tokens / logits bit-identical, decode speed unchanged. RSS unchanged (head working-set trim rejected: −3 % decode).
+- [x] Milestone 6 (§4n): GPU KV pool sized from `--vram-budget-mib 3835` (129 MiB at 16K, was 65): resident layers 36 / 28 / 12 / 4 at 512 / 2K / 4K / 8K, `--kv-ring 3` copy ring (2 layers ahead), decode attention grid resized to the live length in the graph. Bit-exact vs M5; greedy 4K **25.4 → 26.6**, 8K **16.8 → 17.8** tok/s (T 0.6 +4–5 %), ≤ 3,833 MiB, 0 spill. Persistent-block / char4 attention v2: bit-exact but slower from 2K, rejected.
 
 ### Remaining — Speed
-1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
+1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies; budgeted pool + ring done, §4n) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
 2. ~~Overlap the certified head with the next GPU step~~ — done (§4j). Next: better sampling guesses (§4j Next).
 3. Optional INT4 scout for the CPU `lm_head` (§4b Next).
 
@@ -1013,6 +1097,7 @@ frequent rows did not fix it. Mapping alone costs nothing: no trim = base timing
 - Certified head (§4i): `calibrate_head_order.py [--packed-only]` (writes `<ckpt>/lm_head_order.safetensors`, loaded by `load_head_order`); `bench_head_cert.py [--all]` (CPU only, 4,096 cached held-out positions, exactness per sampler + escalation + guess hit rates → logs/bench_head_cert.{log,json}); `bench_kv_offload.py --phase speed --head-sampler greedy|legacy --tag T`; API `head.set_sampling(...)`, `head.early_rows` / `head.on_guess`, `cpu_lm_head_ops.topk_canonical`.
 - Head / GPU overlap (§4j): `--overlap-rows 16384` / `--no-overlap` (`add_kv_args`, server); `bench_overlap.py [--rows N] [--steps 300] [--skip greedy sampled turns guard]` (overlap off vs on bit-exactness, ~6 min → logs/bench_overlap.{log,json}); `bench_kv_offload.py --phase speed --sampler greedy|t0.6|t0.7 [--overlap-rows N | --no-overlap]`; `NF4Decoder.spec_stats`, `drop_speculation()`.
 - Prefix cache / OpenAI API (§4k): `prefix_cache.py` (`PrefixKVCache`); server `--prefix-cache-dir kv_cache --prefix-cache-gb 4 --prefix-ram-gb 1 --prefix-min-tokens 1024 | --no-prefix-cache`; `bench_prefix_cache.py [--tokens 8192]` (GPU gate, ~3 min); `test_prefix_cache.py` (CPU unit test); `test_openai_api.py` (against a running server, ~3 min).
+- KV pool / attention grid (§4n): `--vram-budget-mib 3835`, `--kv-ring 3`, `--attn-grid live|full` (`add_kv_args`, server, `bench_kv_offload.py`; speed rows print the resident layers / ring / pool); `NF4Decoder.resident_summary()`, `_plan`, `_set_attn_grid`; `cuda_kv_offload.cpp` `graph_kernel_nodes` / `set_kernel_grid_x`; `cuda_decode_attn_ops.q8_split_fn`.
 - RAM (§4m): `bench_ram.py [--max-ctx N] [--tag T]` (in-process stages, ~1 min) or `--attach-port 8000` (running server); `ReadOnlySafetensors` in `run_qwen3_nf4.py`.
 - Prefill attention (§4l): `--prefill-attn flash|fp32` (`add_kv_args`, server; default flash, in the prefix-cache fingerprint); `NF4Decoder._attend_q8_flash`; `bench_prefill_attn.py` (1,000-token bit-identity + 15,360-token KL / top-1 vs fp32 and the split3 control, ~6 min → logs/bench_prefill_attn.{log,json}); `bench_kv_offload.py --prefill-attn fp32|flash` (the parity phase needs fp32).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.

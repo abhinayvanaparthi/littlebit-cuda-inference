@@ -13,7 +13,7 @@ RUNNING server_littlebit.py (default http://127.0.0.1:8000, Stage 4 backend, def
       /api/reset (the injected tokens left the KV cache consistent)
   [8] prefix KV cache: a ~1.6K-token prompt, /api/reset (live cache forgotten), the same prompt again -> restored from
       the prefix cache (usage.prompt_tokens_details.cached_tokens), identical greedy answer
-  [9] device VRAM < 3,820 MiB
+  [9] device VRAM < 3,850 MiB (the pinned GPU KV pool fills --vram-budget-mib 3835; PROJECT_HANDOFF §4n)
 Run:  .venv\\Scripts\\python.exe test_openai_api.py [--url http://127.0.0.1:8000]      (~3 min, prints ALL PASS)
 """
 import argparse
@@ -162,7 +162,7 @@ def main():
 
     info = json.loads(http("/api/info"))
     print(f"[9] device VRAM {info['vram_device_used_mib']} MiB; {info['detail']}")
-    check(info["vram_device_used_mib"] is None or info["vram_device_used_mib"] < 3820, "device VRAM < 3,820 MiB")
+    check(info["vram_device_used_mib"] is None or info["vram_device_used_mib"] < 3850, "device VRAM < 3,850 MiB")
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
 
 

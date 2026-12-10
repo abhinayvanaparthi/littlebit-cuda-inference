@@ -9,6 +9,9 @@
 //   set_memcpy_sizes(exec, nodes, dsts, srcs, bytes, kind)   resizes those nodes in the instantiated graph
 //                               (cudaGraphExecMemcpyNodeSetParams1D: applies to later launches only), so one
 //                               graph copies exactly the filled tokens at every position.
+//   graph_kernel_nodes(graph, func)   kernel nodes of a captured graph that launch `func` (a host stub address).
+//   set_kernel_grid_x(exec, nodes, grid_x)   sets gridDim.x of those nodes in the instantiated graph (later
+//                               launches only): the decode attention grid follows the live length (PROJECT_HANDOFF §4n).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -74,10 +77,45 @@ void set_memcpy_sizes(int64_t exec, const std::vector<int64_t>& nodes, const std
     }
 }
 
+std::vector<int64_t> graph_kernel_nodes(int64_t graph, int64_t func) {
+    cudaGraph_t g = (cudaGraph_t)(uintptr_t)graph;
+    size_t n = 0;
+    CK(cudaGraphGetNodes(g, nullptr, &n));
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (n) CK(cudaGraphGetNodes(g, nodes.data(), &n));
+    std::vector<int64_t> out;
+    for (auto node : nodes) {
+        cudaGraphNodeType t;
+        CK(cudaGraphNodeGetType(node, &t));
+        if (t != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams p{};
+        if (cudaGraphKernelNodeGetParams(node, &p) != cudaSuccess) {   // driver-API launches (cuBLAS): not ours
+            cudaGetLastError();
+            continue;
+        }
+        if ((int64_t)(uintptr_t)p.func == func) out.push_back((int64_t)(uintptr_t)node);
+    }
+    return out;
+}
+
+void set_kernel_grid_x(int64_t exec, const std::vector<int64_t>& nodes, int64_t grid_x) {
+    TORCH_CHECK(grid_x > 0, "grid_x must be > 0");
+    cudaGraphExec_t e = (cudaGraphExec_t)(uintptr_t)exec;
+    for (int64_t nd : nodes) {
+        cudaGraphNode_t node = (cudaGraphNode_t)(uintptr_t)nd;
+        cudaKernelNodeParams p{};
+        CK(cudaGraphKernelNodeGetParams(node, &p));      // the template node's arguments (owned by the graph)
+        p.gridDim.x = (unsigned)grid_x;
+        CK(cudaGraphExecKernelNodeSetParams(e, node, &p));
+    }
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("alloc_pinned", &alloc_pinned, "cudaHostAlloc block as a CPU uint8 tensor");
     m.def("device_ptr", &device_ptr, "device address of a mapped pinned tensor");
     m.def("memcpy_async", &memcpy_async, "cudaMemcpyAsync on the current stream");
     m.def("graph_memcpy_nodes", &graph_memcpy_nodes, "memcpy nodes of a cudaGraph_t: (node, dst, src, bytes, kind)");
     m.def("set_memcpy_sizes", &set_memcpy_sizes, "resize memcpy nodes of an instantiated graph");
+    m.def("graph_kernel_nodes", &graph_kernel_nodes, "kernel nodes of a cudaGraph_t that launch the given function");
+    m.def("set_kernel_grid_x", &set_kernel_grid_x, "set gridDim.x of kernel nodes of an instantiated graph");
 }

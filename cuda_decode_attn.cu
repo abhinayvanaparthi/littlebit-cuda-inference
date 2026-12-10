@@ -289,6 +289,11 @@ __global__ void __launch_bounds__(256) kv_store_q8_kernel(
 
 extern "C" int decode_attn_num_splits(int max_len) { return (max_len + CHUNK - 1) / CHUNK; }
 
+// Host stub of the q8 / n_rep 4 split kernel: the decode graph finds its 36 kernel nodes by this function and resizes
+// their grid to the live plan capacity (cuda_kv_offload.cpp set_kernel_grid_x). The kernel reads its partial-slot
+// stride from num_splits, never gridDim.x, so any grid >= the live pieces computes the same bits (PROJECT_HANDOFF §4n).
+extern "C" const void* decode_attn_q8_split_fn() { return (const void*)decode_attn_split_kernel<true, 4>; }
+
 static void launch_split(bool q8, int n_rep, dim3 grid, cudaStream_t stream, const __half* q, const void* K,
                          const void* V, const __half* Ks, const __half* Vs, CacheLayout lay, const uint8_t* const* pp,
                          const int64_t* pos, float* part_m, float* part_l, float* part_acc, int num_splits,

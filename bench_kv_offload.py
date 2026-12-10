@@ -12,6 +12,8 @@ bench_kv_offload.py - gates for the pinned-RAM Q8 KV cache (run_qwen3_nf4.py --k
                 after the decoder (and its pinned cache) was built.
                 --sampler greedy|t0.6|t0.7 picks the decode loop's sampler (t0.x = the server sampler, seeded, top-k 20);
                 --overlap-rows N / --no-overlap set the head / GPU overlap (the row prints the overlap hit rate).
+                --vram-budget-mib N / --kv-ring K / --attn-grid live|full set the pinned GPU pool (the row prints
+                the resident layers of the decode plan, the ring and the pool size).
 --phase niah    single needle, 5 depths (0 / 25 / 50 / 75 / 100 %) in a ~15,000-token wikitext-test haystack.
 
 Run:  .\\run_with_msvc.bat bench_kv_offload.py --phase ref|parity|speed|niah   -> logs/bench_kv_offload_<phase>.{log,json}
@@ -45,14 +47,18 @@ def gate_prompts(tok):
 
 OVERLAP_ROWS = None                                          # head / GPU overlap (None: the decoder default)
 PREFILL_ATTN = None                                          # prefill attention (None: the decoder default)
+POOL_OPTS = {}                                               # --vram-budget-mib / --kv-ring (pinned pool)
 
 
 def make_decoder(model, cache_len, offload, mode="graph"):
     if offload in (None, "head"):                            # pre-offload code (ref phase / speed baseline)
         return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", overlap_rows=OVERLAP_ROWS,
                           prefill_attn=PREFILL_ATTN)
+    if offload == "none":
+        return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", kv_offload="none", overlap_rows=OVERLAP_ROWS,
+                          prefill_attn=PREFILL_ATTN, attn_grid=POOL_OPTS.get("attn_grid"))
     return NF4Decoder(model, cache_len, mode=mode, kv_dtype="q8", kv_offload=offload, overlap_rows=OVERLAP_ROWS,
-                      prefill_attn=PREFILL_ATTN)
+                      prefill_attn=PREFILL_ATTN, **POOL_OPTS)
 
 
 SAMPLERS = {"t0.6": dict(temperature=0.6, top_p=0.95, top_k=20, repetition_penalty=1.05),
@@ -252,6 +258,8 @@ def phase_speed(args, model, tok, res):
                    "head_ms": round(hs.get("total_ms", 0.0), 2), "head_fallbacks": hs.get("fallbacks"),
                    "head_levels": hs.get("levels"), "sampler": args.sampler, "overlap_rows": dec.overlap_rows,
                    "overlap_hits": hit, "spec": sp,
+                   "resident_layers": dec._plan(n + 1)[1] if dec.offload else len(dec.kv),
+                   "kv_ring": dec.ring if dec.offload else None, "gpu_pool_mib": round(dec.kv_bytes / 2 ** 20, 1),
                    "max_dedicated_mib": max_d, "max_nvidia_smi_mib": smp.max_smi,
                    "max_shared_mib": max_s, "base_shared_mib": base.get("shared_mib"),
                    "spill_mib": round(max_s - base.get("shared_mib", 0.0), 1), "samples": ns,
@@ -261,6 +269,7 @@ def phase_speed(args, model, tok, res):
             print(f"[speed] {offload:<6} {n:>6} tok: prefill {row['prefill_tok_s']:7.1f} tok/s ({t_pre:6.1f} s) | decode "
                   f"{row['decode_tok_s']:5.2f} tok/s ({row['decode_ms']:.1f} ms: head {row['head_ms']:.1f}, "
                   f"{row['head_fallbacks']} FP16 fallbacks, rows {row['head_levels']}; overlap hits {hit}) | "
+                  f"resident {row['resident_layers']} ring {row['kv_ring']} pool {row['gpu_pool_mib']:.0f} MiB | "
                   f"max dedicated {max_d:7.1f} MiB (nvidia-smi "
                   f"{smp.max_smi:.0f}) | shared {max_s:.1f} "
                   f"(spill {row['spill_mib']:+.1f}) | torch peak {row['torch_peak_alloc_mib']} / "
@@ -316,9 +325,13 @@ def main():
     ap.add_argument("--prefill-attn", choices=["flash", "fp32"], default=None,
                     help="prefill attention beyond 1,024 keys (default: the decoder default, flash); the parity "
                          "phase's stored reference was recorded with the fp32 path")
+    ap.add_argument("--vram-budget-mib", type=int, default=None, help="pinned GPU pool budget (default: decoder default)")
+    ap.add_argument("--kv-ring", type=int, default=None, help="pinned ring slots (default: decoder default)")
+    ap.add_argument("--attn-grid", choices=["live", "full"], default=None, help="decode attention grid (A/B)")
     ap.add_argument("--tag", default="", help="suffix of the log / json names")
     args = ap.parse_args()
-    global OVERLAP_ROWS, PREFILL_ATTN
+    global OVERLAP_ROWS, PREFILL_ATTN, POOL_OPTS
+    POOL_OPTS = {"vram_budget_mib": args.vram_budget_mib, "kv_ring": args.kv_ring, "attn_grid": args.attn_grid}
     OVERLAP_ROWS = 0 if args.no_overlap else args.overlap_rows
     PREFILL_ATTN = args.prefill_attn
     os.makedirs("logs", exist_ok=True)

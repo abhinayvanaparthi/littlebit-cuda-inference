@@ -76,6 +76,11 @@ def kv_store_q8_ptr(k, v, ptr, pos, k_center=None, rot_k=False, mirror_ptr=0):
     get_attn_ext().kv_store_q8_ptr(k, v, ptr, pos, k_center, rot_k, int(mirror_ptr))
 
 
+def q8_split_fn():
+    """Host stub address of the q8 split kernel: identifies its nodes in a captured CUDA graph."""
+    return get_attn_ext().q8_split_fn()
+
+
 def q8_rec_bytes(n_kv):
     return n_kv * 260
 
