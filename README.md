@@ -4,6 +4,7 @@ Little Bit is a single-model inference engine for **Qwen3-8B**. It was written f
 
 - **Weights:** the transformer layers are quantized offline to randomized-Hadamard NF4 with GPTQ (4.125 bpw, 3.34 GiB on the GPU).
 - **Throughput:** greedy decode reaches **34.5 tok/s** at a 512-token context. Prefill runs at **418 tok/s** on a 15,360-token prompt.
+- **Speculative decoding:** prompt-lookup drafts verified in one batched pass give **+77–162 %** on code edits and +10–42 % on RAG answers (512 → 15K context), with output bit-identical to plain decode.
 - **Context:** **16,384 tokens** by default and up to 32,768, using an INT8 (Q8) KV cache that lives in pinned host RAM.
 - **Memory:** peak dedicated VRAM is 3,833 MiB, with **0 MiB WDDM spill**.
 
@@ -11,7 +12,8 @@ Little Bit is a single-model inference engine for **Qwen3-8B**. It was written f
 - the CPU `lm_head`, for greedy and top-k sampling;
 - KV offload vs the all-GPU cache;
 - CPU/GPU overlap;
-- the VRAM pool and the decode attention grid.
+- the VRAM pool and the decode attention grid;
+- speculative decoding, for greedy and seeded sampling.
 
 The quantized model itself is *not* identical to FP16 Qwen3-8B: mean KL 0.035 and 94.8 % top-1 agreement on held-out text (see [Limitations](#honest-limitations)).
 
@@ -66,6 +68,22 @@ Configuration: pinned 16,384-token Q8 cache, `--vram-budget-mib 3835`, 3-slot ri
 |---|---|
 | `--kv-offload none` (all-GPU cache, max 2,560 tokens) | 35.25 tok/s @ 512, 33.18 @ 2,048; 3,865 MiB |
 | Server chat, streamed (incl. sampling and detokenization) | 29–30 tok/s |
+
+### Prompt-lookup speculative decoding
+Default on (`--no-speculative` or `"speculative": false` per request turns it off). Greedy, 256 new tokens, plain vs speculative from the same prefill; rates include the server sampler loop, so they sit below the pure-decode table above.
+
+| Workload | Context | Plain (v1.1) tok/s | Speculative tok/s | Speedup | Drafts fired | Accepted / verify (max 3) |
+|---|---|---|---|---|---|---|
+| Code edit (rewrite a source file) | 460 | 25.9 | **45.8** | +77 % | 22 % | 2.86 |
+| | 4,024 | 20.4 | **38.8** | +90 % | 22 % | 2.82 |
+| | 14,960 | 8.6 | **22.5** | +162 % | 23 % | 2.81 |
+| RAG (answer from a document) | 284 / 4,012 / 14,903 | 24.9 / 20.3 / 8.9 | 28.6 / 22.4 / 12.6 | +15 / +10 / +42 % | 10–14 % | 2.0–2.3 |
+| JSON from notes | 404 / 4,009 / 14,900 | 24.1 / 19.6 / 8.3 | 23.4 / 19.3 / 9.1 | −2.7 / −1.1 / +10 % | 2–9 % | 0.5–1.3 |
+| Open chat | 402 / 4,001 / 14,917 | 26.9 / 21.5 / 9.1 | 26.8 / 21.3 / 9.1 | −0.2 / −0.8 / −0.6 % | < 1 % | — |
+
+- Seeded sampling (T 0.7, top-k 20, r 1.05): code edit @4K +85 %, RAG +11 %, chat −0.8 %; ids identical to plain decode.
+- Server, code edit: 29.8 → **53.2 tok/s** greedy, 27.7 → 45.4 at T 0.7.
+- Single pairs vary ±2–3 % run to run; chat averaged −0.7 % over 11 pairs. Peak 3,853 MiB, 0 spill, NIAH 5/5 at 15K.
 
 ### Prefix-cache restore
 | Prompt | Fresh prefill (flash) | Warm restore (OS file cache) | **Cold restore** (unbuffered NVMe read) |
@@ -163,6 +181,12 @@ About 3.5 GiB of the private commit is WDDM's commit charge for GPU allocations.
   - Their argmax launches the next GPU step before the head finishes.
   - A miss rewrites only one KV slot and replays. Output is identical with `--no-overlap`.
 
+### Prompt-lookup speculative decoding
+- **Drafts:** the latest 4-, 3- or 2-gram of prompt + output is looked up in a per-order hash map; the 3 tokens that followed its last earlier occurrence are the draft.
+- **Verify:** one CUDA-graph replay runs 4 positions with a multi-row NF4 GEMV and a multi-query Q8 attention kernel that reproduce the one-token kernels' arithmetic order. The certified CPU head scores the 4 rows in one AVX-512 pass. Every row is bit-identical to what sequential decode would compute.
+- **Exact sampling:** the sampler walks the verified rows in order with its own RNG, so greedy and seeded sampling emit the same tokens as plain decode; a mismatch commits the verified prefix and continues. No rejection sampling is needed.
+- **Cost gate:** per request, measured step / verify times and accepted tokens per n-gram order decide whether a draft is worth verifying, so chat without repeats stays on the overlapped one-token path.
+
 ### Prefill, prefix cache, loading
 - **Prefill attention:** runs in 512-token chunks. Chunks attending to ≤ 1,024 keys use FP32 math SDPA (bit-identical to the original path).
   - Longer ones use fused FP16 memory-efficient SDPA per KV head, with FP32 softmax and accumulation and no score matrix in memory.
@@ -188,7 +212,8 @@ About 3.5 GiB of the private commit is WDDM's commit charge for GPU allocations.
 - **Full-model GPTAQ ("Stage 5"): failed.** A 4-layer subset showed −96 % KL. On all 36 layers, KL rose 0.035 → 0.044 and MBPP fell 11 → 9 / 20, because the correction fits calibration noise as drift compounds with depth. The checkpoint was deleted; recipes are now validated with a full-model fake-quant pass first.
 - **PyTorch memory-efficient SDPA for decode: rejected.** It rounds P to FP16, giving 2–16× the attention error of the FP32 decode kernel.
 - **Trimming the FP16 head from the working set: rejected.** It saves 1.07 GiB RSS, but scattered re-score rows then page-fault, costing 3–6 ms per step (−2–3 % decode).
-- **Batched speculative verify is not ready.** The tiled NF4 kernels at M = 2–8 are row-for-row bit-identical to the M = 1 GEMV but take 2.1–4.2× as long. The eager prefill path is not bit-identical to graph decode (KL ≤ 5.9e-5) and is 3–4× slower from 4K. See Milestone 7 below.
+- **Speculative verify through the existing kernels: rejected.** The tiled NF4 kernels at M = 2–8 are row-for-row bit-identical to the M = 1 GEMV but take 2.1–4.2× as long, and the eager prefill path is not bit-identical to graph decode (KL ≤ 5.9e-5). Speculative decoding instead uses dedicated row-exact multi-row / multi-query kernels and a verify graph (M = 4 verify: 1.45 / 1.40 / 1.03 × a decode step at 512 / 4K / 15K).
+- **Verify width 4, not 8.** Each captured verify graph costs ~20–24 MiB of driver memory; M = 4 + M = 8 together peaked at 3,865 MiB, over the 3,860 MiB budget.
 
 ---
 
@@ -226,6 +251,7 @@ Key flags:
 | `--vram-budget-mib N` | 3835 | target peak dedicated VRAM; lower it if other apps use the GPU |
 | `--prefill-attn flash\|fp32` | `flash` | long-chunk prefill attention (fp32 = reference path) |
 | `--no-overlap` | off | disable the speculative head/GPU overlap (bit-identical, slower) |
+| `--no-speculative` | speculative on | plain one-token decode instead of prompt-lookup drafts (bit-identical; per request: `"speculative": false`) |
 | `--kv-ring K`, `--attn-grid live\|full` | 3, `live` | A/B switches for the ring depth and attention grid |
 | `--no-prefix-cache`, `--prefix-cache-gb`, `--prefix-ram-gb` | on, 4, 1 | persistent prefix KV cache |
 | `--host`, `--port` | 127.0.0.1, 8000 | bind address |
@@ -283,6 +309,7 @@ Each script prints `ALL PASS`. One `test_web_ui.mjs` check ("text streams in whi
 The deeper parity and speed benches each document their gate and expected runtime in the script header:
 - `bench_kv_offload.py --phase parity|speed|niah`
 - `bench_overlap.py`
+- `bench_verify.py`, `bench_spec.py` (speculative decoding: exactness + speed)
 - `bench_head_cert.py`
 - `bench_prefill_attn.py`
 - `bench_prefix_cache.py`
@@ -293,7 +320,7 @@ The deeper parity and speed benches each document their gate and expected runtim
 ## Repository map
 | Path | What it is |
 |---|---|
-| `run_qwen3_nf4.py` | loader (read-only maps), `NF4Decoder` (CUDA graph, Q8 KV, offload pool / ring, overlap, prefill), CLI runner |
+| `run_qwen3_nf4.py` | loader (read-only maps), `NF4Decoder` (CUDA graph, Q8 KV, offload pool / ring, overlap, verify graph, prefill), prompt-lookup `Speculator`, CLI runner |
 | `cuda_nf4_hadamard.cu` / `cuda_nf4_prefill.cu` | NF4 + FWHT decode GEMV / tiled kernels; tensor-core prefill (cuBLAS) |
 | `cuda_decode_attn.cu` | Q8/FP16 split decode attention, `kv_store_q8`, pointer-table variants |
 | `cuda_kv_offload.cpp` | pinned host block, async copies, graph memcpy / kernel node updates |
@@ -303,7 +330,7 @@ The deeper parity and speed benches each document their gate and expected runtim
 | `quantize_qwen3_nf4_hadamard.py`, `calib_dataset.py`, `calibrate_*.py` | quantizer, calibration data, KV-center and head-order calibration |
 | `bench_*.py`, `test_*.py` | gates and benchmarks (see each header) |
 | `bench_official_suite.py` | lm-eval suite: FP16 (layer-streamed) vs `Q4_K_M` vs Stage 4 |
-| `PROJECT_HANDOFF.md` | full engineering log: every measurement, gate and rejected experiment (§4–§4o) |
+| `PROJECT_HANDOFF.md` | full engineering log: every measurement, gate and rejected experiment (§4–§4s) |
 | `littlebit_legacy.py`, `run_qwen3_int2.py`, `cuda_unpack.cu`, `cuda_int2_*` | earlier tracks: 0.55 bpw LittleBit factorization, INT2 GPTQ (superseded) |
 
 Checkpoints, `logs/`, `kv_cache/` and `calib_cache/` are gitignored. The numbers above come from runs recorded in `PROJECT_HANDOFF.md`.
@@ -321,12 +348,7 @@ Checkpoints, `logs/`, `kv_cache/` and `calib_cache/` are gitignored. The numbers
 - **VRAM headroom is ~95 MiB** below this GPU's spill point. Other GPU clients (browsers, games) can push it over; lower `--vram-budget-mib` if that happens.
 - **No distributed weights.** You must quantize locally from `Qwen/Qwen3-8B`.
 - **Benchmarks are single runs.** They were taken on a thermally variable laptop, and only same-session pairs are compared.
-- **Future work (Milestone 7, prompt-lookup speculative decoding)** is measured feasible but needs new kernels:
-  1. a row-exact multi-row NF4 GEMV (M ≤ 8) that streams the weights once;
-  2. an M-query Q8 split-attention kernel that reproduces the M = 1 kernel per row;
-  3. a captured verify graph per M bucket that shares one PCIe fetch across all M tokens.
-
-  The payoff would be largest at 8K–16K, where one verify costs about one PCIe-bound step.
+- **Speculative decoding helps only repetitive output.** Code edits, RAG answers and structured rewrites gain; open-ended chat drafts on < 1 % of tokens and runs within noise of plain decode (−0.7 % mean). It is off for requests with `logprobs`.
 
 ## Credits
 - **Base model:** [Qwen/Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B), Qwen Team (Apache 2.0).

@@ -103,8 +103,9 @@ class Stage4Backend:
     reuse = True                                   # NF4Decoder.prefill(start=...) continues a cached prefix
 
     def __init__(self, checkpoint_dir, max_cache_len=None, kv_offload=None, overlap_rows=None, prefix_opts=None,
-                 prefill_attn=None, pool_opts=None):
+                 prefill_attn=None, pool_opts=None, speculative=False):
         self.prefill_attn, self.pool_opts = prefill_attn, pool_opts or {}
+        self.speculative, self.speculator = bool(speculative), None
         self.ckpt, self.req_len, self.kv_offload, self.overlap_rows = checkpoint_dir, max_cache_len, kv_offload, overlap_rows
         self.prefix_opts, self.prefix = prefix_opts, None
 
@@ -113,16 +114,21 @@ class Stage4Backend:
         return os.path.exists(os.path.join(checkpoint_dir, "model.safetensors.index.json"))
 
     def load(self):
-        from run_qwen3_nf4 import build_decoder, load_nf4_model
+        from run_qwen3_nf4 import SPEC_K, Speculator, build_decoder, load_nf4_model
         self.model, self.tokenizer = load_nf4_model(self.ckpt)
         self.decoder = build_decoder(self.model, self.req_len, cuda_graph=True, kv_dtype="q8",
                                      kv_offload=self.kv_offload, overlap_rows=self.overlap_rows,
-                                     prefill_attn=self.prefill_attn, **self.pool_opts)
+                                     prefill_attn=self.prefill_attn,
+                                     verify_m=(SPEC_K + 1,) if self.speculative else (), **self.pool_opts)
+        if self.speculative and self.decoder.verify_sizes and hasattr(self.model.lm_head, "forward_batch"):
+            self.speculator = Speculator(self.decoder, self.model.lm_head)
+            self.model.lm_head._batch_buffers(SPEC_K + 1)            # pinned buffers allocated up front
         self.capacity = self.decoder.capacity
         self.decoder.prefill(torch.arange(1000, 1040).view(1, -1))       # warm-up: tensor-core prefill path
         where = (f"pinned RAM {self.decoder.host_bytes / MIB:,.0f} MiB" if self.decoder.offload else "on the GPU")
         self.detail = (f"Q8 KV cache {self.capacity} ({where}) · tensor-core prefill · CUDA-graph decode · "
-                       f"certified CPU lm_head" + (" overlapped with the GPU" if self.decoder.overlap_rows > 0 else ""))
+                       f"certified CPU lm_head" + (" overlapped with the GPU" if self.decoder.overlap_rows > 0 else "")
+                       + (f" · prompt-lookup speculative decoding (M = {SPEC_K + 1})" if self.speculator else ""))
         if self.prefix_opts and self.decoder.kv_layout:
             from prefix_cache import PrefixKVCache
             o = self.prefix_opts
@@ -206,6 +212,7 @@ class Stage4Backend:
                               repetition_penalty=p.repetition_penalty, seen=seen)
 
     def unload(self):
+        self.speculator = None
         self.decoder.free()
         self.decoder = self.model = None
 
@@ -220,7 +227,8 @@ def make_backend(name, args):
                              0 if getattr(args, "no_overlap", False) else getattr(args, "overlap_rows", None), prefix,
                              getattr(args, "prefill_attn", None),
                              {"vram_budget_mib": getattr(args, "vram_budget_mib", None),
-                              "kv_ring": getattr(args, "kv_ring", None), "attn_grid": getattr(args, "attn_grid", None)})
+                              "kv_ring": getattr(args, "kv_ring", None), "attn_grid": getattr(args, "attn_grid", None)},
+                             getattr(args, "speculative", False))
     from littlebit_legacy import LittleBitBackend
     return LittleBitBackend()
 
@@ -293,6 +301,7 @@ class ChatRequest(BaseModel):
     logprobs: bool = False                        # per-token log-probabilities (log_softmax of the head's logits)
     top_logprobs: int = Field(0, ge=0, le=20)
     max_thinking_tokens: Optional[int] = Field(None, ge=0)   # then "</think>\n\n" is injected
+    speculative: Optional[bool] = None            # prompt-lookup speculation: None = server default, False = plain (A/B)
 
 
 class BackendRequest(BaseModel):
@@ -353,6 +362,7 @@ class Engine:
                 "backend": b.name if b else None, "label": b.label if b else None,
                 "detail": b.detail if b else None, "capacity": b.capacity if b else None,
                 "prefix_reuse": bool(b and b.reuse), "cached_tokens": len(self.cached),
+                "speculative": bool(getattr(b, "speculator", None)) if b else None,
                 "kv_tokens": getattr(b, "kv_tokens", None) if b else None,
                 "prefix_cache": None if not getattr(b, "prefix", None) else {
                     "entries": len(b.prefix.entries), "disk_mib": round(b.prefix.disk_bytes() / MIB),
@@ -440,6 +450,14 @@ class Engine:
 
         gen = torch.Generator(device=logits.device)
         gen.manual_seed(req.seed if req.seed is not None else int.from_bytes(os.urandom(4), "little"))
+        # prompt-lookup speculation (bit-identical; not with logprobs, which read every step's logits)
+        spec = getattr(b, "speculator", None)
+        if spec is not None and (req.speculative is False or req.logprobs):
+            spec = None
+            b.decoder.guess_filter = None                # no overlap filter left from an aborted speculative turn
+        if spec is not None:
+            spec.reset_stats()
+            spec.start(ids, logits, greedy_tokens=req.temperature <= 0 and req.repetition_penalty == 1.0)
         seen = torch.zeros(1, logits.shape[-1], dtype=torch.bool, device=logits.device)
         seen[0, torch.tensor(ids, device=logits.device)] = True
         channel, stream = "answer", TokenTextStream(tok)
@@ -497,7 +515,12 @@ class Engine:
             if cancel.is_set():
                 finish = "cancelled"
                 break
-            tok_id = forced.pop(0) if forced else sample(logits, seen, req, gen)
+            if forced:
+                tok_id = forced.pop(0)
+            elif spec is not None and spec.token() is not None:
+                tok_id = spec.token()                    # greedy: the verified row's certified argmax
+            else:
+                tok_id = sample(spec.logits() if spec is not None else logits, seen, req, gen)
             if req.logprobs and tok_id not in self.stop_ids:
                 lp = torch.log_softmax(logits.float(), dim=-1)[0]
                 top = torch.topk(lp, req.top_logprobs) if req.top_logprobs else None
@@ -532,7 +555,10 @@ class Engine:
             if n >= max_new:
                 finish = "length" if max_new == min(req.max_new_tokens, cap) else "context"
                 break
-            logits = b.step(tok_id)
+            if spec is not None:
+                spec.feed(tok_id, allow_draft=not forced)   # a pending verified token costs nothing
+            else:
+                logits = b.step(tok_id)
             self.cached.append(tok_id)
             steps += 1
             if time.perf_counter() - last >= STATS_EVERY_S:
@@ -540,6 +566,8 @@ class Engine:
                 emit(stats())
         if not stop_hit[0]:
             out(stream.flush(), final=True)
+        if spec is not None:
+            spec.finish()                                # the cache holds exactly the fed tokens
         if hasattr(b, "end_turn"):
             b.end_turn()                                 # no speculative token stays behind
         torch.cuda.synchronize()
@@ -547,7 +575,8 @@ class Engine:
         answer, reasoning = "".join(parts["answer"]), "".join(parts["think"])
         done.update(finish_reason=finish, answer=answer.lstrip("\n"), reasoning=reasoning.strip("\n"),
                     prefill_ms=round(prefill_s * 1000, 1), prompt_tokens=len(ids), reused_tokens=start,
-                    restored_tokens=restored, thinking_tokens=think_n)
+                    restored_tokens=restored, thinking_tokens=think_n,
+                    speculative=dict(spec.stats) if spec is not None else None)
         emit(done)
         if hasattr(b, "save_prefix"):                    # after the reply went out: persist the conversation's KV
             try:
@@ -559,6 +588,8 @@ class Engine:
             s1 = b.spec_stats()
             hits, miss = s1["hits"] - spec0["hits"], s1["misses"] - spec0["misses"]
             ov = f" | overlap hits {hits}/{hits + miss}"
+        if spec is not None:
+            ov += f" | speculative {spec.summary()}"
         print(f"[chat] {b.name} | prompt {len(ids)} tok (reused {start}{f', {restored} from the prefix cache' if restored else ''}, "
               f"prefilled {prefilled} in "
               f"{prefill_s * 1000:.0f} ms) | {n} tok at {done['decode_tok_s']} tok/s | {finish} | context "
@@ -671,6 +702,7 @@ class OAIChatRequest(BaseModel):
     n: int = 1
     max_thinking_tokens: Optional[int] = Field(None, ge=0)
     enable_thinking: Optional[bool] = None
+    speculative: Optional[bool] = None            # extension: prompt-lookup speculation (None = server default)
     chat_template_kwargs: Optional[dict] = None
     tools: Optional[List[dict]] = None
     tool_choice: Optional[Union[str, dict]] = None
@@ -819,7 +851,7 @@ def oai_to_chat(o: OAIChatRequest) -> ChatRequest:
                        repetition_penalty=rep if o.repetition_penalty is None else o.repetition_penalty,
                        max_new_tokens=o.max_completion_tokens or o.max_tokens or mx, seed=o.seed, stop=stop,
                        logprobs=o.logprobs, top_logprobs=(o.top_logprobs or 0) if o.logprobs else 0,
-                       max_thinking_tokens=o.max_thinking_tokens)
+                       max_thinking_tokens=o.max_thinking_tokens, speculative=o.speculative)
 
 
 def oai_logprob(ev):
@@ -1005,6 +1037,12 @@ def main():
                     help="head / GPU overlap: next decode step launched on the argmax of the first N frequency-ordered "
                          "scout rows (bit-identical; default 16384)")
     ap.add_argument("--no-overlap", action="store_true", help="no head / GPU overlap (A/B)")
+    from run_qwen3_nf4 import DEFAULT_SPECULATIVE, SPEC_K
+    ap.add_argument("--speculative", dest="speculative", action="store_true", default=DEFAULT_SPECULATIVE,
+                    help=f"prompt-lookup speculative decoding: n-gram drafts of {SPEC_K} tokens verified in one "
+                         f"M = {SPEC_K + 1} replay, bit-identical (default {'on' if DEFAULT_SPECULATIVE else 'off'}; "
+                         f"per request: \"speculative\": false)")
+    ap.add_argument("--no-speculative", dest="speculative", action="store_false", help="plain one-token decode (A/B)")
     ap.add_argument("--prefill-attn", choices=["flash", "fp32"], default="flash",
                     help="Q8 prefill attention beyond 1,024 keys: fused fp16 memory-efficient SDPA (default) or fp32")
     ap.add_argument("--vram-budget-mib", type=int, default=None,

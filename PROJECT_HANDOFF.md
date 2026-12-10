@@ -1305,9 +1305,90 @@ bit-identical to sequential M = 1 decode: hidden state, logits and argmax.
   - `test_kv_q8.py`, `test_cpu_lm_head.py` ALL PASS.
 
 ### Next
-- Phase B (prompt-lookup drafts in `run_qwen3_nf4.py` + `server_littlebit.py`, greedy bit-identical to
-  `--no-speculative`, M = 4 / K = 3).
+- ~~Phase B~~ — done (§4s).
 - Fewer verify-graph nodes: a fused row-exact RMSNorm would cut ~1,400 nodes and part of the 20 MiB.
+
+## 4s. Milestone 7 Phase B — prompt-lookup speculative decoding (2026-12-11)
+Drafts come from the conversation itself: when the latest 4-, 3- or 2-gram of prompt + output occurred earlier, the 3
+tokens that followed it are verified in one M = 4 replay of the §4r verify graph plus one batched certified head
+call. Every emitted token and every seeded sample is bit-identical to plain decode. Default ON (`--speculative`);
+`--no-speculative` (CLI, server) and per-request `"speculative": false` are the A/B.
+
+### Design (`run_qwen3_nf4.py` `PromptLookupDrafter` / `Speculator`; `server_littlebit.py` `Engine.chat`)
+- **Drafter:** one dict per n-gram order (4, 3, 2) from n-gram → index of the token after its latest occurrence,
+  updated in O(1) per appended token. `draft()` tries n = 4, then 3, then 2 and returns up to K = 3 tokens
+  (`SPEC_K`; M = 4 is the only verify graph captured, §4r). Short drafts are padded with their last token.
+- **Lazy commit (`Speculator.feed`):** the caller keeps its own loop and calls `feed(t)` where it called
+  `decoder.step(t)`. With a verify pending, a picked token equal to the next drafted token is already in the cache
+  and costs nothing. A mismatch commits the verified prefix (`decoder.commit(i + 1)`) and processes `t` with a new
+  verify or a plain overlapped step. `finish()` commits before the turn ends, so `seq_len` is exactly the fed tokens.
+- **Exactness:**
+  - Verified rows (hidden, logits, certified argmax) are bit-identical to sequential decode (§4r).
+  - The caller samples them in order with its own RNG, so seeded sampling draws the same numbers. No rejection
+    sampling is needed: the target distribution is evaluated exactly at every position.
+  - Under a repetition penalty, row i is certified with the penalty set plus `draft[:i]`
+    (`forward_batch(extra_seen=...)`), i.e. what sequential decode would hold there.
+  - The tokens-only path (certified ids, no logits rows) is used only for temperature 0 with no penalty.
+    Elsewhere the caller samples the logits rows: GPU torch applies the penalty divide via a reciprocal, so a CPU
+    penalized argmax could differ.
+- **Head / GPU overlap:** the §4j split hook skips its speculative M = 1 launch when the early guess would start a
+  worthwhile draft (`guess_filter`), so the next feed verifies instead.
+- **Cost gate** (scheduling only; outputs never change):
+  - EMA (0.3) wall times of plain steps, verifies and the cold step right after a verify (no overlapped launch to
+    reuse, so its extra time is charged to the verify), plus accepted tokens per verify for each n-gram order.
+  - Verify when `(1 + E[accepted_n]) × t_step > t_verify + (t_cold − t_step)`. Nothing is drafted before a plain step
+    was timed; before the first verify `t_verify = 1.5 × t_step`. Priors are 2.0 / 1.5 / 0.4 accepted for n = 4 / 3 / 2.
+  - A gated order is probed every 16 skipped drafts; the interval doubles (up to 256) after each probe that does
+    not pay and resets when one does.
+  - **All estimates reset per generation** (`start()`). In the first full run they persisted across requests: after
+    JSON / chat turns n = 4 was backed off, and the next seeded code-edit turn verified once in 256 tokens
+    (−1.4 / −2.2 % instead of +96 %).
+- **Server:** speculation runs for `/api/chat` and `/v1/chat/completions` (streaming, non-streaming, tool calls,
+  thinking-budget injections, which feed with drafting off) except with `logprobs` (needs every step's logits). The
+  `done` event carries `speculative` stats and the `[chat]` log line a summary.
+
+### Gates (`bench_spec.py`; logs/bench_spec.json, logs/bench_spec_gate2.json, logs/bench_spec_15k.json)
+Each case: one prefill, then plain → speculative → plain with the same prefill logits and seed. Plain = the v1.1
+engine path. The plain rate is the mean of the two plain runs. Rates include the server sampler and Python loop,
+so they sit below the pure-decode table (§4n).
+- **Exactness:** ids identical in every case below (greedy 3 × 300, the 12 workload cases, 6 seeded server-sampler
+  cases, NIAH). CLI `generate()` A/B identical on 6 runs (top-p without top-k at r 1.18, greedy, T 0.6 / r 1.05).
+  Server: plain vs speculative vs speculative-streamed text identical (greedy and T 0.7 seed 5).
+- **Greedy workloads, 256 new tokens** (RAG@512 / RAG@4K / JSON@512 end at 88 / 107 / 166 tokens):
+
+| Workload | Prompt | v1.1 tok/s | M7 tok/s | Speedup | Draft fire | Accepted / verify |
+|---|---|---|---|---|---|---|
+| Code edit | 460 | 25.86 | **45.79** | +77.1 % | 22.0 % | 2.86 |
+| Code edit | 4,024 | 20.43 | **38.77** | +89.8 % | 22.4 % | 2.82 |
+| Code edit | 14,960 | 8.58 | **22.51** | +162.3 % | 23.1 % | 2.81 |
+| RAG | 284 | 24.87 | 28.64 | +15.1 % | 13.6 % | 2.08 |
+| RAG | 4,012 | 20.31 | 22.42 | +10.4 % | 10.3 % | 2.00 |
+| RAG | 14,903 | 8.86 | 12.59 | +42.0 % | 14.1 % | 2.28 |
+| JSON | 404 | 24.05 | 23.40 | −2.7 % | 2.4 % | 0.50 |
+| JSON | 4,009 | 19.55 | 19.34 | −1.1 % | 2.4 % | 1.00 |
+| JSON | 14,900 | 8.26 | 9.10 | +10.2 % | 9.0 % | 1.30 |
+| Chat | 402 | 26.88 | 26.83 | −0.2 % | 0.8 % | 1.50 |
+| Chat | 4,001 | 21.52 | 21.34 | −0.8 % | 0.4 % | 0.00 |
+| Chat | 14,917 | 9.13 | 9.07 | −0.6 % | 0.4 % | 0.00 |
+
+- **3 × 300 greedy** (bench_overlap prompts): chat −0.3 %, code +0.8 %, prose −3.4 %.
+- **Seeded server samplers** (T 0.7 / p 0.8 / k 20 / r 1.05 and T 0.6 / p 0.95 / k 20 / r 1.05): code edit @4K
+  +85.4 / +86.3 %, RAG @4K +11.1 / +10.5 %, chat @512 −0.8 / −1.5 %.
+- **Server** (`/v1/chat/completions`, code edit, 884-token context): 29.8 → **53.2** tok/s greedy, 27.7 → **45.4**
+  tok/s at T 0.7.
+- **Noise:** single plain-vs-speculative pairs swing ±2–3 % (JSON@512 / 4K read +2.3 / +3.8 % in the previous run
+  with the same drafts). Chat with speculation on averaged −0.7 % (11 chat-type pairs over two runs, −2.5 … +0.7 %),
+  within the ≤ 1 % bar for default ON. The cost is the drafter / filter bookkeeping plus ~1 unprofitable probe verify
+  per generation.
+- **NIAH 15K:** 5/5 (drafts did not fire on the 1-token needle answers).
+- **VRAM:** GPU watcher peaks 3,851 / 3,853 MiB (smi / dedicated; full run) and 3,847 / 3,849 (15K + NIAH run
+  on the final gate), 0 MiB WDDM spill; server `/v1` test 3,843 MiB.
+- **Tests:** `test_cpu_lm_head.py`, `test_server_api.py`, `test_openai_api.py`, `node test_web_ui.mjs` ALL PASS.
+
+### Next
+- Longer drafts where they pay: code edit accepts 2.8 of 3. An M = 8 graph costs 24 MiB of driver memory, so it
+  only fits alongside M = 4 with a smaller GPU KV pool (§4r). Try it as a long-context-only option.
+- Draft from a second source (the previous turn's answer is already in the history; a tool result is too).
 
 ---
 
@@ -1355,6 +1436,10 @@ bit-identical to sequential M = 1 decode: hidden state, logits and argmax.
 
   At 512 / 4K / 15K, all M rows (hidden, logits, argmax) are bit-identical to sequential decode. An M = 4 verify
   costs 1.45 / 1.40 / 1.03 × a decode step on the GPU. Peak 3,841 MiB, 0 spill. M = 8 misses the 28 ms kernel targets.
+- [x] Milestone 7 Phase B (§4s): prompt-lookup speculative decoding (n-gram 4 / 3 / 2 drafts of 3 tokens, one M = 4
+  verify, per-request cost gate), default ON. Ids and seeded samples bit-identical to plain decode. Greedy code edit
+  **+77 / +90 / +162 %** at 512 / 4K / 15K, RAG +10–42 %, chat within noise (mean −0.7 %); server code edit
+  29.8 → 53.2 tok/s. NIAH 5/5, ≤ 3,853 MiB, 0 spill.
 
 ### Remaining — Speed
 1. Long-context decode (PCIe-bound at 8K–16K: 0.6–1.15 GB/token ≈ 53–103 ms; the 20.8 ms attention kernel is hidden under the copies; budgeted pool + ring done, §4n) (prefill attention done: 418 tok/s at 15K, §4l) — §4h Next. 16K context itself is done (§4h). Not via a 4/5/6-bit KV cache: closed negative (§4g).
@@ -1392,6 +1477,11 @@ bit-identical to sequential M = 1 decode: hidden state, logits and argmax.
 - Prefix cache / OpenAI API (§4k): `prefix_cache.py` (`PrefixKVCache`); server `--prefix-cache-dir kv_cache --prefix-cache-gb 4 --prefix-ram-gb 1 --prefix-min-tokens 1024 | --no-prefix-cache`; `bench_prefix_cache.py [--tokens 8192]` (GPU gate, ~3 min); `test_prefix_cache.py` (CPU unit test); `test_openai_api.py` (against a running server, ~3 min).
 - KV pool / attention grid (§4n): `--vram-budget-mib 3835`, `--kv-ring 3`, `--attn-grid live|full` (`add_kv_args`, server, `bench_kv_offload.py`; speed rows print the resident layers / ring / pool); `NF4Decoder.resident_summary()`, `_plan`, `_set_attn_grid`; `cuda_kv_offload.cpp` `graph_kernel_nodes` / `set_kernel_grid_x`; `cuda_decode_attn_ops.q8_split_fn`.
 - Verify engine (§4r): `NF4Decoder(verify_m=(4,))` / `build_decoder(..., verify_m=...)`, `verify(tokens)`, `commit(n)`, `prefetch_after_verify()`, `rewind(n)`, `can_verify(M)`; `TwoStageCPUHead.forward_batch(H, logits=False)`; kernels `decode_attention_q8_mq`, `int8_gemv_batch`, NF4 `set_multi(False)` (A/B); tests `test_nf4_multi.py`, `test_decode_attn_mq.py`, `test_cpu_lm_head.py` [batch]; gates `bench_verify.py [--ctx 512 4096 15000] [--m 4 8] [--mark-file F]` (exactness + latency, ~4 min).
+- Speculative decoding (§4s): `--speculative` (default) / `--no-speculative` (`add_kv_args`, server), request field
+  `speculative`; `SPEC_K`, `SPEC_NGRAMS`, `PromptLookupDrafter`, `Speculator` (`start` / `feed` / `logits` / `token` /
+  `finish` / `summary`) in `run_qwen3_nf4.py`; `forward_batch(extra_seen=...)`; gate `bench_spec.py [--ctx 512 4096
+  15000] [--workloads code_edit rag json chat] [--new 256] [--skip 3x300 workload sampled niah] [--mark-file F]`
+  (exactness + speed, ~30 min full).
 - RAM (§4m): `bench_ram.py [--max-ctx N] [--tag T]` (in-process stages, ~1 min) or `--attach-port 8000` (running server); `ReadOnlySafetensors` in `run_qwen3_nf4.py`.
 - Prefill attention (§4l): `--prefill-attn flash|fp32` (`add_kv_args`, server; default flash, in the prefix-cache fingerprint); `NF4Decoder._attend_q8_flash`; `bench_prefill_attn.py` (1,000-token bit-identity + 15,360-token KL / top-1 vs fp32 and the split3 control, ~6 min → logs/bench_prefill_attn.{log,json}); `bench_kv_offload.py --prefill-attn fp32|flash` (the parity phase needs fp32).
 - Phase 2 diagnostic: `eval_tasks_fp16_vs_nf4.py [--mbpp 20] [--gsm8k 10] [--no-think] [--checkpoint-dir D] [--fp16-from logs/eval_tasks.json]` (real tasks, exact FP16 greedy via Stage 4 draft + layer-streamed FP16 verify, ~50 min); `blame_nf4_layers.py` (per-layer / per-projection fake-quant KL, 17 min; also the `NF4Source` / `stream_eval` / `score_variants` library); `shootout_nf4_recipes.py --layers 0,1,2,3 --recipes base,Bd,BdC2,... [--extra-web 8] [--check-base] [--check-ckpt DIR]` (recipe switches A/B/Bd/C1/C2/D, ~5 min per recipe x 4 layers); `test_shootout_solvers.py`; `calib_dataset.BROAD_MIX`, `load_c4_heldout`.

@@ -98,6 +98,13 @@ MAX_CTX_LIMIT = 32768                       # decode-attention kernel: <= 512 pi
 # 15,360 tokens: 167 -> 440 tok/s, KL vs fp32 7.6e-5 (split3 control 1.0e-4), top-1 100 % (PROJECT_HANDOFF §4l).
 DEFAULT_PREFILL_ATTN = "flash"
 DEFAULT_OVERLAP_ROWS = 16384               # vs 8192: +1-2.6 tok/s on 300-token chat / code (hit rate +4-7 points)
+# Prompt-lookup speculative decoding (PROJECT_HANDOFF §4s): when the last n tokens (n = 4, then 3, then 2) occurred
+# earlier in the prompt + reply, the SPEC_K tokens that followed them are verified in one M = SPEC_K + 1 replay
+# (§4r verify graph); every emitted token is bit-identical to plain decode. M = 4: the batched kernels meet their
+# targets there (M = 8 costs 2.5x a decode step at 512 and a 2nd graph would cross the VRAM cap).
+DEFAULT_SPECULATIVE = True
+SPEC_K = 3
+SPEC_NGRAMS = (4, 3, 2)
 
 
 def default_cache_len(kv_dtype, kv_offload="none"):
@@ -337,6 +344,7 @@ class NF4Decoder:
         self.capture_s = 0.0
         self.kv_bytes = self.host_bytes = 0
         self.ring = 2                           # pinned: rotating GPU slots of the decode graph (2 for prefill / eager)
+        self._verify, self._vpending, self.guess_filter = {}, None, None
         if mode == "dynamic":
             return
         assert max_cache_len % 64 == 0 and 64 <= max_cache_len <= MAX_CTX_LIMIT, \
@@ -407,6 +415,7 @@ class NF4Decoder:
         self._fetch_nodes = None          # graph mode + offload: memcpy node per layer 2..35, in layer order
         self._attn_nodes = None           # graph mode, q8, attn_grid "live": the 36 attention kernel nodes
         self._verify, self._vpending = {}, None     # multi-token verify graphs by M (speculative decoding)
+        self.guess_filter = None          # Speculator: skip the overlap launch when the guess would start a draft
         if mode == "graph":
             self._capture()
             for vm in sorted(set(int(x) for x in verify_m)):
@@ -1089,6 +1098,12 @@ class NF4Decoder:
             self._spec_fails = 0
         return True
 
+    def _on_guess(self, q, guess):
+        """Split hook: launch the next step on the early guess unless guess_filter declines it (the speculative
+        decoder verifies drafted tokens instead when the guess would start a draft)."""
+        if self.guess_filter is None or self.guess_filter(guess):
+            self._speculate(q, guess)
+
     def _speculate(self, q, guess):
         """Split hook of the CPU head (runs while it scores the remaining rows): the next step on the early guess."""
         self._launch(q, guess)
@@ -1116,7 +1131,7 @@ class NF4Decoder:
             return logits
         head.after_d2h = nxt                    # queue the copies while the CPU computes the logits
         if spec:
-            head.early_rows, head.on_guess = self.overlap_rows, (lambda g: self._speculate(p + 1, g))
+            head.early_rows, head.on_guess = self.overlap_rows, (lambda g: self._on_guess(p + 1, g))
         try:
             return head(self.out)[:, -1, :]
         finally:
@@ -1132,6 +1147,223 @@ class NF4Decoder:
                 setattr(self, name, None)
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+
+
+class PromptLookupDrafter:
+    """n-gram prompt lookup: for the last n tokens (n = 4, then 3, then 2) the most recent earlier occurrence in the
+    token history (prompt + reply) proposes the up to k tokens that followed it. One dict per n maps an n-gram to the
+    index of the token after its latest occurrence; append() is O(len(ngrams)), draft() as well."""
+
+    def __init__(self, ngrams=SPEC_NGRAMS, k=SPEC_K):
+        self.ngrams, self.k = tuple(ngrams), int(k)
+        self.reset([])
+
+    def reset(self, ids):
+        self.toks, self.index = [], {n: {} for n in self.ngrams}
+        for t in ids:
+            self.append(t)
+
+    def sync(self, ids):
+        """History = ids: extends when ids continue the current history (the next turn of a chat), else rebuilds."""
+        ids = list(ids)
+        if len(ids) >= len(self.toks) and ids[:len(self.toks)] == self.toks:
+            for t in ids[len(self.toks):]:
+                self.append(t)
+        else:
+            self.reset(ids)
+
+    def append(self, t):
+        toks, n_tok = self.toks, len(self.toks)
+        for n in self.ngrams:                          # n-grams ending at the previous token now have a follower
+            if n_tok >= n:
+                self.index[n][tuple(toks[n_tok - n:])] = n_tok
+        toks.append(int(t))
+
+    def draft(self, extra=None):
+        """(up to k proposed next tokens, n of the matching n-gram), or ([], 0). extra: a token not yet in the
+        history, looked up as if appended (the overlap guess filter)."""
+        n_max = max(self.ngrams)
+        tail = self.toks[-n_max:] if extra is None else self.toks[-(n_max - 1):] + [int(extra)]
+        n_tok = len(self.toks) + (extra is not None)
+        for n in self.ngrams:
+            if n_tok > n:
+                j = self.index[n].get(tuple(tail[-n:]))
+                if j is not None and j < len(self.toks):
+                    return self.toks[j:j + self.k], n
+        return [], 0
+
+
+class Speculator:
+    """Prompt-lookup speculative decoding on an NF4Decoder with a verify graph of M = k + 1 (PROJECT_HANDOFF §4s).
+
+    The caller keeps its own token loop: it picks each token from logits() (or token() in greedy mode), processes
+    it, and then calls feed(token), exactly where it would call decoder.step(token). Bit-identical to step():
+      - feed(t): when a draft is pending and t equals its next token, t is already in the cache (nothing runs);
+        otherwise the pending verify is committed up to the last matching token and t goes through a new verify
+        (draft found, can_verify) or through decoder.step(t) (the overlapped M = 1 path).
+      - verified rows are bit-identical to step()'s logits; the caller samples them in order with its own sampler
+        and RNG, so seeded sampling draws the same numbers. Under a repetition penalty the head certifies row i with
+        the penalty set plus the first i drafted tokens (what sequential decode would hold there).
+      - finish(): commits the pending verify (seq_len = every fed token); call it before the turn ends.
+    greedy_tokens=True (temperature 0 and no repetition penalty): the CPU head returns the certified argmax ids
+    only (no logits); token() gives them.
+    Cost gate (scheduling only, never the output): the speculator times its plain steps and its verifies (EMA of the
+    wall time of feed(), so the head / GPU overlap and the context length are priced in) and tracks the tokens
+    accepted per verify for each n-gram order. The plain step right after a verify has no overlapped launch to
+    reuse, so it is timed separately (t_cold) and its extra cost is charged to the verify. A draft is verified only
+    when (1 + expected accepted) x t_step > t_verify + (t_cold - t_step); nothing is drafted before a plain step was
+    timed, and before the first verify t_verify = PRIOR_VERIFY x t_step. A gated order is probed after PROBE_EVERY
+    skipped drafts so its estimate can recover; the interval doubles after each probe that does not pay (up to
+    PROBE_MAX) and resets when one does.
+    """
+
+    EMA, PROBE_EVERY, PROBE_MAX = 0.3, 16, 256
+    PRIOR_ACC = {4: 2.0, 3: 1.5, 2: 0.4}       # accepted tokens per verify before any evidence, by n-gram order
+    PRIOR_VERIFY = 1.5                         # verify / step time before the first verify (§4r: 1.03-1.45 GPU)
+
+    def __init__(self, decoder, head, k=SPEC_K, ngrams=SPEC_NGRAMS):
+        self.dec, self.head, self.m = decoder, head, k + 1
+        assert self.m in decoder.verify_sizes, f"decoder has no verify graph for M = {self.m}"
+        self.drafter = PromptLookupDrafter(ngrams, k)
+        self.vs = None
+        self.greedy_tokens = False
+        self.last_logits = None
+        self.t_step = self.t_verify = self.t_cold = None       # EMA wall time: plain step / verify / step after one
+        self.cold = False                                     # the last launch was a verify
+        self.acc = {n: self.PRIOR_ACC.get(n, 1.0) for n in self.drafter.ngrams}   # EMA accepted per verify, by n
+        self.skipped = {n: 0 for n in self.drafter.ngrams}
+        self.probe_every = {n: self.PROBE_EVERY for n in self.drafter.ngrams}   # all reset by start()
+        self.reset_stats()
+
+    def reset_stats(self):
+        self.stats = {"feeds": 0, "steps": 0, "verifies": 0, "drafted": 0, "accepted": 0, "skipped_guesses": 0,
+                      "gated": 0, "by_n": {n: [0, 0] for n in self.drafter.ngrams}}     # n -> [verifies, accepted]
+
+    def _ema(self, old, x):
+        return x if old is None else old + self.EMA * (x - old)
+
+    def _worth(self, n, probe=True):
+        """Verify a draft from an n-gram of order n? (1 + E[accepted]) x step time vs verify time."""
+        if self.t_step is None:
+            return False                       # time a plain step first
+        t_verify = self.t_verify if self.t_verify is not None else self.PRIOR_VERIFY * self.t_step
+        extra = max(0.0, self.t_cold - self.t_step) if self.t_cold is not None else 0.0
+        if (1.0 + self.acc[n]) * self.t_step > t_verify + extra:
+            return True
+        if probe:
+            self.skipped[n] += 1
+            if self.skipped[n] >= self.probe_every[n]:
+                self.skipped[n] = 0
+                return True
+            self.stats["gated"] += 1
+        return False
+
+    def _paid(self, n, acc):
+        """After a verify of order n kept acc drafted tokens: did it beat plain steps? (probe interval back-off)"""
+        if self.t_step is None or self.t_verify is None:
+            return True
+        extra = max(0.0, self.t_cold - self.t_step) if self.t_cold is not None else 0.0
+        return (1.0 + acc) * self.t_step > self.t_verify + extra
+
+    def start(self, history, logits=None, greedy_tokens=False):
+        """New generation: history = the prompt ids in the cache, logits = the prefill's last-position logits."""
+        self.drafter.sync(history)
+        self.vs, self.last_logits, self.greedy_tokens = None, logits, bool(greedy_tokens)
+        self.cold = True                                      # the first step after a prefill has no overlap either
+        # every estimate is per generation: acceptance depends on the prompt, step / verify times on the context
+        # length and on the sampler (logits rows vs certified ids), so one request never gates the next
+        self.t_step = self.t_verify = self.t_cold = None
+        self.acc = {n: self.PRIOR_ACC.get(n, 1.0) for n in self.drafter.ngrams}
+        self.skipped = {n: 0 for n in self.drafter.ngrams}
+        self.probe_every = {n: self.PROBE_EVERY for n in self.drafter.ngrams}
+        self.dec.guess_filter = self._guess_ok
+
+    def _guess_ok(self, guess):
+        """Overlap split hook: skip the speculative M = 1 launch when the guessed token would start a draft (the
+        next feed verifies instead). Only a scheduling choice: outputs are unaffected."""
+        d, n = self.drafter.draft(extra=guess)
+        if d and self._worth(n, probe=False):
+            self.stats["skipped_guesses"] += 1
+            return False
+        return True
+
+    def logits(self):
+        """[1, V] logits for the next pick (a verified row while a draft is pending)."""
+        vs = self.vs
+        if vs is not None:
+            return vs["rows"][vs["i"]:vs["i"] + 1]
+        return self.last_logits
+
+    def token(self):
+        """Greedy mode: the certified argmax of the next pick if a verify is pending, else None (use logits())."""
+        vs = self.vs
+        return vs["toks"][vs["i"]] if (vs is not None and vs["toks"] is not None) else None
+
+    def feed(self, t, allow_draft=True):
+        """t was picked and processed: put it in the cache (see the class doc). allow_draft=False: plain step
+        (injected tokens follow, so a draft would not be used)."""
+        t = int(t)
+        st = self.stats
+        st["feeds"] += 1
+        self.drafter.append(t)
+        vs = self.vs
+        if vs is not None:
+            i = vs["i"]
+            if i < len(vs["draft"]) and t == vs["draft"][i]:
+                vs["i"] = i + 1                        # already in the cache (verify slot p + i + 1)
+                st["accepted"] += 1
+                return
+            self._resolve(i)                           # keep the verified tokens up to the previous pick
+        draft, n = self.drafter.draft() if allow_draft else ([], 0)
+        t0 = time.perf_counter()
+        if draft and self.dec.can_verify(self.m) and self._worth(n):
+            toks = [t] + draft + [draft[-1]] * (self.m - 1 - len(draft))
+            hid = self.dec.verify(toks)
+            out = self.head.forward_batch(hid, after_d2h=self.dec.prefetch_after_verify,
+                                          logits=not self.greedy_tokens, extra_seen=toks[1:])
+            self.vs = {"draft": draft, "n": n, "i": 0, "rows": None if self.greedy_tokens else out,
+                       "toks": out if self.greedy_tokens else None}
+            self.last_logits = None
+            self.t_verify = self._ema(self.t_verify, time.perf_counter() - t0)
+            self.cold = True
+            st["verifies"] += 1
+            st["drafted"] += len(draft)
+            return
+        self.last_logits = self.dec.step(t)
+        dt = time.perf_counter() - t0
+        if self.cold:
+            self.t_cold = self._ema(self.t_cold, dt)
+        else:
+            self.t_step = self._ema(self.t_step, dt)
+        self.cold = False
+        st["steps"] += 1
+
+    def _resolve(self, i):
+        """The pending verify keeps its first i + 1 tokens; update the acceptance estimate of its n-gram order."""
+        vs, self.vs = self.vs, None
+        self.dec.commit(i + 1)
+        n = vs["n"]
+        self.acc[n] = self._ema(self.acc[n], float(i))
+        if self._paid(n, float(i)):
+            self.probe_every[n] = self.PROBE_EVERY
+        else:
+            self.probe_every[n] = min(self.PROBE_MAX, 2 * self.probe_every[n])
+        bn = self.stats["by_n"][vs["n"]]
+        bn[0] += 1
+        bn[1] += i
+
+    def finish(self):
+        """End of the generation: commit a pending verify (seq_len = every fed token), unhook the overlap filter."""
+        if self.vs is not None:
+            self._resolve(self.vs["i"])
+        self.dec.guess_filter = None
+
+    def summary(self):
+        st = self.stats
+        v = st["verifies"]
+        return (f"drafts {v} / {st['feeds']} feeds ({100 * v / max(st['feeds'], 1):.1f} %), accepted "
+                f"{st['accepted']} / {st['drafted']} drafted ({st['accepted'] / max(v, 1):.2f} per verify), "
+                f"{st['gated']} gated by cost")
 
 
 def build_decoder(model, max_cache_len=None, cuda_graph=True, verbose=True, kv_dtype=DEFAULT_KV_DTYPE,
@@ -1183,6 +1415,12 @@ def add_kv_args(ap):
     ap.add_argument("--prefill-attn", choices=["flash", "fp32"], default=DEFAULT_PREFILL_ATTN,
                     help="Q8 prefill attention beyond 1,024 keys: fused fp16 memory-efficient SDPA (flash, default) "
                          "or the fp32 math path (A/B)")
+    ap.add_argument("--speculative", dest="speculative", action="store_true", default=DEFAULT_SPECULATIVE,
+                    help=f"prompt-lookup speculative decoding: n-gram drafts of {SPEC_K} tokens verified in one "
+                         f"M = {SPEC_K + 1} replay, bit-identical output (Q8 graph decode; default "
+                         f"{'on' if DEFAULT_SPECULATIVE else 'off'})")
+    ap.add_argument("--no-speculative", dest="speculative", action="store_false",
+                    help="plain one-token decode (A/B)")
 
 
 def kv_kwargs(args):
@@ -1193,7 +1431,8 @@ def kv_kwargs(args):
         return {"kv_dtype": "fp16", "kv_offload": "none", "overlap_rows": overlap_rows(args),
                 "prefill_attn": getattr(args, "prefill_attn", None)}
     return {"kv_dtype": "q8", "kv_offload": args.kv_offload, "overlap_rows": overlap_rows(args),
-            "prefill_attn": getattr(args, "prefill_attn", None), **pool}
+            "prefill_attn": getattr(args, "prefill_attn", None),
+            "verify_m": (SPEC_K + 1,) if getattr(args, "speculative", False) else (), **pool}
 
 
 def overlap_rows(args):
@@ -1201,8 +1440,9 @@ def overlap_rows(args):
 
 
 def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization compresses large language models by",
-             max_new_tokens=64, temperature=0.7, top_p=0.9, repetition_penalty=1.18):
-    """Same prompt handling, sampler (run_qwen3_int2.sample_next_token) and report as Stage 3's generate()."""
+             max_new_tokens=64, temperature=0.7, top_p=0.9, repetition_penalty=1.18, speculative=False):
+    """Same prompt handling, sampler (run_qwen3_int2.sample_next_token) and report as Stage 3's generate().
+    speculative: prompt-lookup drafts verified by the decoder's verify graph (Speculator); same tokens."""
     print("\n" + "=" * 80)
     print("RUNNING GENERATION BENCHMARK")
     print(f"Prompt: \"{prompt}\"")
@@ -1232,6 +1472,10 @@ def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization
     prefill_tps = seq_len / max(prefill_time, 1e-6)
 
     context_tokens = input_ids[0].tolist()
+    spec = None
+    if speculative and decoder.verify_sizes and isinstance(model.lm_head, TwoStageCPUHead):
+        spec = Speculator(decoder, model.lm_head)
+        spec.start(context_tokens, logits)
     next_token_id = sample_next_token(logits, context_tokens, temperature, top_p, repetition_penalty)
     generated_tokens = [next_token_id]
     context_tokens.append(next_token_id)
@@ -1244,12 +1488,18 @@ def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization
     for _ in range(max_new_tokens - 1):
         if next_token_id in eos_token_ids:
             break
-        logits = decoder.step(next_token_id).clone()
+        if spec is not None:
+            spec.feed(next_token_id)
+            logits = spec.logits().clone()
+        else:
+            logits = decoder.step(next_token_id).clone()
         next_token_id = sample_next_token(logits, context_tokens, temperature, top_p, repetition_penalty)
         generated_tokens.append(next_token_id)
         context_tokens.append(next_token_id)
         print(tokenizer.decode([next_token_id], skip_special_tokens=True), end="", flush=True)
 
+    if spec is not None:
+        spec.finish()
     torch.cuda.synchronize()
     decode_time = time.perf_counter() - t_decode_start
     num_generated = len(generated_tokens)
@@ -1268,6 +1518,8 @@ def generate(model, tokenizer, decoder, prompt="Sub-1-bit and 2-bit quantization
         print(f"lm_head per call:   {st['total_ms']:.2f} ms (GPU wait + D2H {st['d2h_ms']:.2f}, INT8 scout + top-K "
               f"{st['scout_ms']:.2f}, FP16 re-score {st['rescore_ms']:.2f}) over {st['calls']} calls, "
               f"{model.lm_head.mode_name()}, rows re-scored {st['levels']} ({st['fallbacks']} full-FP16 fallbacks)")
+    if spec is not None:
+        print(f"Speculative:        {spec.summary()}")
     print("=" * 80)
     return generated_tokens, decode_tps
 
@@ -1296,4 +1548,5 @@ if __name__ == "__main__":
                                 head_topk=args.head_topk, head_guard=args.head_guard)
     dec = build_decoder(model, args.max_cache_len, cuda_graph=not args.no_cuda_graph, **kv_kwargs(args))
     generate(model, tok, dec, prompt=args.prompt, max_new_tokens=args.max_new_tokens,
-             temperature=args.temperature, top_p=args.top_p, repetition_penalty=args.repetition_penalty)
+             temperature=args.temperature, top_p=args.top_p, repetition_penalty=args.repetition_penalty,
+             speculative=args.speculative)

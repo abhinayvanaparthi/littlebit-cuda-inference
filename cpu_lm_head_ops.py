@@ -268,12 +268,12 @@ class TwoStageCPUHead(nn.Module):
             if out16 is not None:
                 out16.copy_(logits)
             else:
-                token = int(torch.argmax(logits))
+                token = int(torch.argmax(self._penalized(logits, slice(None))))
         elif out16 is not None:
             out16.index_copy_(0, ids, exact)
         else:                                                 # greedy without logits: argmax of the certified rows
-            top = exact.max()                                 # (lowest token id on ties, as argmax over the logits)
-            token = int(ids[exact == top].min())
+            vals = self._penalized(exact, ids)                # (after the repetition penalty, as the sampler; lowest
+            token = int(ids[vals == vals.max()].min())        # token id on ties, as argmax over the logits)
         self.last_tail, self.last_level, self.last_ub = frac, level, ub
         return level, full, token
 
@@ -288,13 +288,15 @@ class TwoStageCPUHead(nn.Module):
             self.copied_b = torch.cuda.Event() if self.pinned else None
 
     @torch.no_grad()
-    def forward_batch(self, hidden_states, after_d2h=None, logits=True):
+    def forward_batch(self, hidden_states, after_d2h=None, logits=True, extra_seen=None):
         """Logits for M <= 8 hidden rows [M, D] (the verify of drafted tokens): the INT8 scout streams its weights
         once for all rows (int8_gemv_batch), then each row is certified as in forward(). Row m of the result is
         bit-identical to forward(hidden_states[m]) under the same sampling spec. Returns [M, V] fp16 on the input's
         device. after_d2h: called once the rows reached the CPU (as self.after_d2h in forward).
         logits=False (greedy spec only): no fp16 logits and no softmax sums; returns the M certified argmax token ids
-        (a list), each equal to argmax(forward(row m))."""
+        (a list), each equal to argmax(forward(row m)) after the repetition penalty.
+        extra_seen (verify of drafted tokens under a repetition penalty): row m is certified with the penalty set the
+        sequential decode would hold there, the spec's `seen` plus extra_seen[:m]."""
         dev = hidden_states.device
         m = hidden_states.shape[0]
         assert hidden_states.dim() == 2 and 1 <= m <= 8, "hidden_states: [M <= 8, D]"
@@ -320,15 +322,24 @@ class TwoStageCPUHead(nn.Module):
         t3 = time.perf_counter()
         st = self.stats
         tokens = []
-        for i in range(m):
-            gm, _, tail, ub = res[4 * i: 4 * i + 4]
-            level, full, tok = self._rescore(h16[i:i + 1], self._bidx[i], gm, tail, ub, self.approx_b[i],
-                                             self.key_b[i], self.out16_b[i] if logits else None)
-            tokens.append(tok)
-            st["calls"] += 1
-            st["fallbacks"] += int(full)
-            name = "full" if full else str(self.levels[level])
-            st["levels"][name] = st["levels"].get(name, 0) + 1
+        seen0 = self.spec["seen"]
+        grow = extra_seen is not None and seen0 is not None and self.spec["penalty"] != 1.0
+        try:
+            for i in range(m):
+                if grow and i > 0:
+                    if i == 1:
+                        self.spec["seen"] = seen0.clone()
+                    self.spec["seen"][int(extra_seen[i - 1])] = True
+                gm, _, tail, ub = res[4 * i: 4 * i + 4]
+                level, full, tok = self._rescore(h16[i:i + 1], self._bidx[i], gm, tail, ub, self.approx_b[i],
+                                                 self.key_b[i], self.out16_b[i] if logits else None)
+                tokens.append(tok)
+                st["calls"] += 1
+                st["fallbacks"] += int(full)
+                name = "full" if full else str(self.levels[level])
+                st["levels"][name] = st["levels"].get(name, 0) + 1
+        finally:
+            self.spec["seen"] = seen0
         t4 = time.perf_counter()
         if not logits:
             out = tokens
