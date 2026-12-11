@@ -279,6 +279,8 @@ They also accept these extensions: `top_k`, `repetition_penalty`, `enable_thinki
 - **Auto-compact:** keep it on, so Cline summarizes the conversation before it outgrows the context.
 - **Timeout:** raise Cline's request timeout to a few minutes. A first request with a long system prompt prefills at ~420–560 tok/s (a 12K-token prompt takes ~25 s), and long generations run at 9–35 tok/s depending on context length.
 - **Later turns are fast:** the server reuses the KV of the shared prefix, from the live cache or the persistent prefix cache (cold restore 0.23–0.60 s at 8K–15K).
+- **Tested live:** Cline created and deleted files in a workspace through the server's native tool calling.
+- **Sampling tip:** set `max_tokens` ≥ 4096 and `temperature` 0.6 (cap `max_thinking_tokens` if thinking runs long). At `T = 0`, Qwen3-8B tends to truncate or loop.
 
 ```bash
 # bash / Git Bash (in PowerShell, put the JSON in req.json and use: curl.exe -N ... -d "@req.json")

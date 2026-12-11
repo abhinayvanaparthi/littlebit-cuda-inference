@@ -55,3 +55,6 @@ models_gguf/
 
 # Persistent prefix KV cache (prefix_cache.py, server --prefix-cache-dir)
 kv_cache/
+
+# Local experiment logs (overnight runs)
+experiments/
